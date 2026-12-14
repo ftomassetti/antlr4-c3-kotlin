@@ -200,7 +200,9 @@ class CodeCompletionCore(private val parser: Parser) {
 
     // A mapping of rule index + token stream position to end token positions.
     // A rule which has been visited before with the same input position will always produce the same output positions.
-    private val shortcutMap: MutableMap<Int, MutableMap<Int, RuleEndStatus>> = HashMap()
+    // Left-recursive rules also depend on the precedence level they were entered with, so for them the precedence is
+    // part of the key. Non-left-recursive rules ignore the precedence level.
+    private val shortcutMap: MutableMap<Int, MutableMap<Long, RuleEndStatus>> = HashMap()
 
     // Follow sets which depend on semantic predicates. They are only valid for the current collection run and are
     // cleared at the start of the next one.
@@ -237,36 +239,44 @@ class CodeCompletionCore(private val parser: Parser) {
 
         tokenStartIndex = context?.start?.tokenIndex ?: 0
         val tokenStream = parser.tokenStream
-        val bufferedStream = tokenStream as? BufferedTokenStream
 
         tokens = ArrayList()
-        var offset = tokenStartIndex
-        while (true) {
-            // A buffered token stream fetches its tokens lazily, so a stream which was never read (or only
-            // partially) has no token at this index yet. Fetch it here.
-            if (bufferedStream != null && offset >= bufferedStream.size()) {
-                bufferedStream.fill()
-            }
+        val savedIndex = tokenStream.index()
+        var positioned = false
+        try {
+            if (!checkCancelled(true)) {
+                tokenStream.seek(tokenStartIndex)
+                positioned = true
+                while (true) {
+                    if (checkCancelled(true)) {
+                        break
+                    }
 
-            val token = tokenStream.get(offset++)
-            if (token.channel == Token.DEFAULT_CHANNEL) {
-                tokens.add(token)
+                    val token = tokenStream.LT(1)
+                    if (token == null) {
+                        break
+                    }
 
-                if (token.tokenIndex >= caretTokenIndex || token.type == Token.EOF) {
-                    break
+                    tokens.add(token)
+                    if (token.tokenIndex >= caretTokenIndex || token.type == Token.EOF) {
+                        break
+                    }
+
+                    tokenStream.consume()
                 }
             }
-
-            // Do not check for the token index here, as we want to end with the first unhidden token on or after
-            // the caret.
-            if (token.type == Token.EOF) {
-                break
+        } finally {
+            if (positioned) {
+                // A cold stream has no stored index yet; leave it where lazy initialization would put it.
+                tokenStream.seek(if (savedIndex >= 0) savedIndex else 0)
             }
         }
 
-        val callStack: MutableList<RuleWithStartToken> = ArrayList()
-        val startRule = context?.ruleIndex ?: 0
-        processRule(atn.ruleToStartState[startRule] as RuleStartState, 0, callStack, 0, 0)
+        if (!cancelled) {
+            val callStack: MutableList<RuleWithStartToken> = ArrayList()
+            val startRule = context?.ruleIndex ?: 0
+            processRule(atn.ruleToStartState[startRule] as RuleStartState, 0, callStack, 0, 0)
+        }
 
         // Follow lists are cached as part of the follow sets, so ignored tokens can only be removed when emitting the
         // result. Replace the lists instead of mutating them to keep the cached follow sets intact.
@@ -563,18 +573,26 @@ class CodeCompletionCore(private val parser: Parser) {
 
         // Start with rule specific handling before going into the ATN walk.
 
-        // Check first if we've taken this path with the same input before.
+        val tokenStride = tokens.size.toLong()
+
+        // Check first if we've taken this path with the same input before. Left-recursive rules depend on the
+        // precedence level they were entered with, so it is part of their cache key.
+        val cacheKey = if (startState.isLeftRecursiveRule) {
+            tokenListIndex.toLong() + precedence.toLong() * tokenStride
+        } else {
+            tokenListIndex.toLong()
+        }
         var positionMap = shortcutMap[startState.ruleIndex]
         if (positionMap == null) {
             positionMap = HashMap()
             shortcutMap[startState.ruleIndex] = positionMap
         } else {
-            if (positionMap.containsKey(tokenListIndex)) {
+            if (positionMap.containsKey(cacheKey)) {
                 if (showDebugOutput) {
                     println("=====> shortcut")
                 }
 
-                return positionMap.getValue(tokenListIndex)
+                return positionMap.getValue(cacheKey)
             }
         }
 
@@ -626,14 +644,11 @@ class CodeCompletionCore(private val parser: Parser) {
                                 if (showDebugOutput) {
                                     println("=====> collected: ${vocabulary.getDisplayName(symbol)}")
                                 }
-                                if (!candidates.tokens.containsKey(symbol)) {
-                                    // Following is empty if there is more than one entry in the set.
+                                val following = candidates.tokens[symbol]
+                                if (following == null) {
                                     candidates.tokens[symbol] = set.following
-                                } else {
-                                    // More than one following list for the same symbol.
-                                    if (candidates.tokens[symbol] !== set.following) {
-                                        candidates.tokens[symbol] = ArrayList()
-                                    }
+                                } else if (following !== set.following) {
+                                    candidates.tokens[symbol] = longestCommonPrefix(following, set.following)
                                 }
                                 candidates.tokensContext[symbol] = context
                             }
@@ -671,13 +686,13 @@ class CodeCompletionCore(private val parser: Parser) {
         // For each such state we store the token index + a list of rules that lead to it.
         val statePipeline = ArrayDeque<PipelineEntry>()
         val visitedStates = HashSet<Long>()
-        val tokenStride = tokens.size.toLong()
 
         // Bootstrap the pipeline.
         statePipeline.addLast(PipelineEntry(startState, tokenListIndex))
 
         while (statePipeline.isNotEmpty()) {
-            if (checkCancelled(false)) {
+            // Check the clock in batches of 128 states to keep it out of the per-state path.
+            if (checkCancelled(timeout > 0 && (statesProcessed and 0x7f) == 0)) {
                 return HashSet()
             }
 
@@ -806,7 +821,7 @@ class CodeCompletionCore(private val parser: Parser) {
         }
 
         // Cache the result, for later lookup to avoid duplicate walks.
-        positionMap[tokenListIndex] = result
+        positionMap[cacheKey] = result
 
         return result
     }

@@ -11,6 +11,7 @@ import org.antlr.v4.runtime.CommonTokenStream
 import org.antlr.v4.runtime.ParserRuleContext
 import org.antlr.v4.runtime.RecognitionException
 import org.antlr.v4.runtime.Recognizer
+import org.antlr.v4.runtime.Token
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -266,6 +267,49 @@ class WhiteboxCoreTest {
     }
 
     @Test
+    fun pollsCancellationWhileCollectingTokensBeforeWalk() {
+        val lexer = WhiteboxLexer(CharStreams.fromString("LOREM ".repeat(2000)))
+        val tokenStream = CommonTokenStream(lexer)
+        val parser = WhiteboxParser(tokenStream)
+        parser.removeErrorListeners()
+
+        val core = CodeCompletionCore(parser)
+        val candidates = core.collectCandidates(
+            2000, options = CollectCandidatesOptions(isCancelled = { true }))
+
+        assertTrue(candidates.isCancelled)
+        assertTrue(tokenStream.size() < 10)
+    }
+
+    @Test
+    fun doesNotTokenizeEntireStreamForCaretAtStart() {
+        val lexer = WhiteboxLexer(CharStreams.fromString("LOREM ".repeat(2000)))
+        val tokenStream = CommonTokenStream(lexer)
+        val parser = WhiteboxParser(tokenStream)
+        parser.removeErrorListeners()
+
+        val core = CodeCompletionCore(parser)
+        core.collectCandidates(0)
+
+        assertTrue(tokenStream.size() < 10)
+    }
+
+    @Test
+    fun preservesTokenStreamPosition() {
+        val lexer = WhiteboxLexer(CharStreams.fromString("LOREM IPSUM "))
+        val tokenStream = CommonTokenStream(lexer)
+        val parser = WhiteboxParser(tokenStream)
+        parser.removeErrorListeners()
+        parser.test4()
+        val savedIndex = tokenStream.index()
+
+        val core = CodeCompletionCore(parser)
+        core.collectCandidates(2)
+
+        assertEquals(savedIndex, tokenStream.index())
+    }
+
+    @Test
     fun caretAtTransitionToRuleWithEmptyFollowSet() {
         val parser = createParser("LOREM ")
         val errorListener = TestErrorListener()
@@ -338,6 +382,19 @@ class WhiteboxCoreTest {
         assertEquals(1, candidates.tokens.size)
         assertTrue(candidates.tokens.containsKey(WhiteboxLexer.DOLOR))
         assertEquals<List<Int>?>(listOf(WhiteboxLexer.SIT), candidates.tokens[WhiteboxLexer.DOLOR])
+    }
+
+    @Test
+    fun mergesIdenticalFollowSetsFromSeparateRules() {
+        val parser = createParser("")
+        parser.removeErrorListeners()
+        val ctx = parser.test12()
+
+        val core = CodeCompletionCore(parser)
+        val candidates = core.collectCandidates(0, ctx)
+
+        assertEquals(setOf(WhiteboxLexer.LOREM), candidates.tokens.keys)
+        assertEquals<List<Int>?>(listOf(WhiteboxLexer.IPSUM), candidates.tokens[WhiteboxLexer.LOREM])
     }
 
     @Test
@@ -450,6 +507,21 @@ class PredicateCoreTest {
         assertFalse(candidates.tokens.containsKey(PredicateLexer.LOREM))
         assertTrue(candidates.tokens.containsKey(PredicateLexer.IPSUM))
     }
+
+    @Test
+    fun checksTimeoutWhileWalkingRuleWithoutNestedRules() {
+        val lexer = PredicateLexer(CharStreams.fromString("LOREM "))
+        val tokenStream = CommonTokenStream(lexer)
+        val parser = PredicateParser(tokenStream)
+        parser.removeErrorListeners()
+        val ctx = parser.timeoutRule()
+        parser.walkDelay = true
+
+        val core = CodeCompletionCore(parser)
+        val candidates = core.collectCandidates(1, ctx, CollectCandidatesOptions(timeout = 100))
+
+        assertTrue(candidates.isCancelled)
+    }
 }
 
 class RecursionCoreTest {
@@ -470,5 +542,37 @@ class RecursionCoreTest {
         assertTrue(candidates.tokens.containsKey(RecursionLexer.ID))
         assertTrue(candidates.tokens.containsKey(RecursionLexer.OPEN_BRACE))
         assertTrue(candidates.tokens.containsKey(RecursionLexer.CLOSE_BRACE))
+    }
+}
+
+class PrecedenceCoreTest {
+    @Test
+    fun keepsShortcutResultsForDifferentPrecedenceLevelsApart() {
+        val lexer = PrecedenceLexer(CharStreams.fromString("a+a+a"))
+        val tokenStream = CommonTokenStream(lexer)
+        val parser = PrecedenceParser(tokenStream)
+        parser.removeErrorListeners()
+        val ctx = parser.start()
+
+        val core = CodeCompletionCore(parser)
+        val candidates = core.collectCandidates(5, ctx)
+
+        assertEquals(setOf(PrecedenceLexer.PLUS, PrecedenceLexer.B, PrecedenceLexer.C),
+            candidates.tokens.keys)
+    }
+}
+
+class ChannelCoreTest {
+    @Test
+    fun usesChannelConfiguredOnTokenStream() {
+        val lexer = ChannelLexer(CharStreams.fromString("LOREM "))
+        val tokenStream = CommonTokenStream(lexer, Token.HIDDEN_CHANNEL)
+        val parser = ChannelParser(tokenStream)
+        parser.removeErrorListeners()
+
+        val core = CodeCompletionCore(parser)
+        val candidates = core.collectCandidates(1)
+
+        assertEquals(setOf(ChannelLexer.IPSUM), candidates.tokens.keys)
     }
 }
