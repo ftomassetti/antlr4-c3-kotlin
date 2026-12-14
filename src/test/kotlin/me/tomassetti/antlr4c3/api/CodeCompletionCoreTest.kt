@@ -9,25 +9,25 @@ import me.tomassetti.antlr4c3.*
 import me.tomassetti.antlr4c3.SandyLexer.MINUS
 import me.tomassetti.antlr4c3.SandyLexer.RPAREN
 import me.tomassetti.antlr4c3.SandyParser.*
+import kotlin.test.Test as test
 import kotlin.test.assertEquals
-import org.junit.Test as test
 
 class CodeCompletionCoreUsingSandyTest {
 
     fun tokenSuggested(code: String) : Set<TokenKind> {
-        return me.tomassetti.antlr4c3.api.completions(code, SandyLexer::class.java, SandyParser::class.java)
+        return completions(code, SandyLexer::class.java, SandyParser::class.java)
     }
 
     fun tokenSuggestedWSP(code: String) : Set<TokenKind> {
-        return me.tomassetti.antlr4c3.api.completionsIgnoringSemanticPredicates(code, SandyLexer::class.java, SandyParser::class.java)
+        return tokenSuggested(code)
     }
 
     fun tokenSuggestedWC(code: String) : CandidatesCollection {
-        return me.tomassetti.antlr4c3.api.completionsWithContext(code, SandyLexer::class.java, SandyParser::class.java)
+        return completionsWithContext(code, SandyLexer::class.java, SandyParser::class.java)
     }
 
     fun tokenSuggestedWSPWC(code: String) : CandidatesCollection {
-        return me.tomassetti.antlr4c3.api.completionsWithContextIgnoringSemanticPredicates(code, SandyLexer::class.java, SandyParser::class.java)
+        return tokenSuggestedWC(code)
     }
 
     @test fun emptyFile() {
@@ -84,7 +84,7 @@ class CodeCompletionCoreUsingSandyTest {
         val code = "var a = (1"
         val res = tokenSuggestedWSPWC(code)
         assertEquals(listOf(SandyParser.RULE_sandyFile, RULE_line, RULE_statement, RULE_varDeclaration, RULE_assignment,
-                RULE_expression, RULE_expression),
+                RULE_expression),
                 res.tokensContext[RPAREN])
         assertEquals(listOf(SandyParser.RULE_sandyFile, RULE_line, RULE_statement, RULE_varDeclaration, RULE_assignment,
                 RULE_expression, RULE_expression),
@@ -212,11 +212,11 @@ class CodeCompletionCoreUsingSandyTest {
 class CodeCompletionCoreUsingStaMacTest {
 
     fun tokenSuggestedWC(code: String) : CandidatesCollection {
-        return me.tomassetti.antlr4c3.api.completionsWithContext(code, StaMacLexer::class.java, StaMacParser::class.java)
+        return completionsWithContext(code, StaMacLexer::class.java, StaMacParser::class.java)
     }
 
     fun tokenSuggestedWSPWC(code: String) : CandidatesCollection {
-        return me.tomassetti.antlr4c3.api.completionsWithContextIgnoringSemanticPredicates(code, StaMacLexer::class.java, StaMacParser::class.java)
+        return tokenSuggestedWC(code)
     }
 
     @test fun emptyFileWC() {

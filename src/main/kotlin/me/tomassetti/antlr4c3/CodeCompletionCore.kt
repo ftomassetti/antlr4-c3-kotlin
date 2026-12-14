@@ -1,5 +1,5 @@
 // This file is released under the MIT license.
-// Copyright (c) 2016-2017, Mike Lischke, Federico Tomassetti
+// Copyright (c) 2016-2026, Mike Lischke, Federico Tomassetti
 //
 // See LICENSE file for more info.
 
@@ -8,15 +8,30 @@ package me.tomassetti.antlr4c3
 import org.antlr.v4.runtime.*
 import org.antlr.v4.runtime.atn.*
 import org.antlr.v4.runtime.misc.IntervalSet
-import java.io.ByteArrayInputStream
-import java.nio.charset.Charset
-import java.util.*
-import kotlin.collections.HashSet
+import java.util.concurrent.ConcurrentHashMap
 
 typealias TokenKind = Int
 typealias RuleIndex = Int
 typealias TokenList = MutableList<TokenKind>
 typealias RuleList = MutableList<RuleIndex>
+typealias RuleKind = Int
+typealias ParserStack = List<RuleKind>
+
+/**
+ * A candidate rule, with the token index at which it started and the call stack that led to it.
+ */
+data class CandidateRule(val startTokenIndex: Int, val ruleList: RuleList)
+
+/**
+ * Options for a single candidate collection run.
+ *
+ * @property timeout Maximum time in milliseconds the collection may take. Values <= 0 disable the timeout.
+ * @property isCancelled Polled during collection; return true to abort the collection.
+ */
+data class CollectCandidatesOptions(
+    val timeout: Long = 0,
+    val isCancelled: () -> Boolean = { false },
+)
 
 // All the candidates which have been found. Tokens and rules are separated (both use a numeric value).
 // Token entries include a list of tokens that directly follow them (see also the "following" member in the FollowSetWithPath class).
@@ -24,21 +39,23 @@ class CandidatesCollection {
 
     // The map keys are the lexer tokens
     // The list consists of further token ids which directly follow the given token in the grammar (if any)
-    var tokens: MutableMap<Int, TokenList> = HashMap()
+    var tokens: MutableMap<TokenKind, TokenList> = HashMap()
 
     // The map keys are the rule indices
-    // The list represents the call stack at which the given rule was found during evaluation
-    // This allows to determine a context for rules that are used in different places
-    var rules: MutableMap<Int, RuleList> = HashMap()
-    var tokensContext = HashMap<TokenKind, ParserStack>()
+    // The value contains the start token index and the call stack at which the given rule was found during evaluation.
+    // This allows to determine a context for rules that are used in different places.
+    var rules: MutableMap<RuleIndex, CandidateRule> = HashMap()
 
-    fun recordToken(tokenKind: TokenKind, followers: TokenList, parserStack: ParserStack) {
-        tokens[tokenKind] = followers
-        tokensContext[tokenKind] = parserStack
-    }
+    // The rule stack that was active when a candidate token was collected. Kept for backwards compatibility of this
+    // port, since the original Kotlin API exposed it.
+    var tokensContext: MutableMap<TokenKind, ParserStack> = HashMap()
+
+    // True if the collection was cancelled or timed out. In that case the candidates may be incomplete.
+    var isCancelled: Boolean = false
 
     override fun toString(): String {
-        return "CandidatesCollection(tokens=$tokens, rules=$rules, tokensContext=$tokensContext)"
+        return "CandidatesCollection(tokens=$tokens, rules=$rules, tokensContext=$tokensContext, " +
+            "isCancelled=$isCancelled)"
     }
 
     fun clear() {
@@ -51,7 +68,7 @@ class CandidatesCollection {
         println("\n\nCollected rules:\n")
         for ((key, value) in this.rules) {
             var path = ""
-            for (token in value) {
+            for (token in value.ruleList) {
                 path += ruleNames[token] + " "
             }
             println(ruleNames[key] + ", path: " + path)
@@ -60,8 +77,9 @@ class CandidatesCollection {
         val sortedTokens: MutableSet<String> = HashSet()
         for ((key, value1) in this.tokens) {
             var value: String = vocabulary.getDisplayName(key)
-            for (following in value1)
+            for (following in value1) {
                 value += " " + vocabulary.getDisplayName(following)
+            }
             sortedTokens.add(value)
         }
 
@@ -79,129 +97,80 @@ class CandidatesCollection {
 // this symbol directly in its rule (i.e. there is no intermediate rule transition). Only single label transitions
 // are considered. This is useful if you have a chain of tokens which can be suggested as a whole, because there is
 // a fixed sequence in the grammar.
-
-private class FollowSetWithPath {
-    var intervals : IntervalSet? = null
-    var path : RuleList = LinkedList()
-    var following : TokenList = LinkedList()
+private class FollowSetWithPath(val intervals: IntervalSet) {
+    var path: RuleList = ArrayList()
+    var following: TokenList = ArrayList()
 
     override fun toString(): String {
         return "FollowSetWithPath(intervals=$intervals, path=$path, following=$following)"
     }
-
 }
 
-// A list of follow sets (for a given state number) + all of them combined for quick hit tests.
+// A list of follow sets (for a given state number) + all of them combined for quick hit tests + whether they are
+// exhaustive (false if subsequent yet-unprocessed rules could add further tokens to the follow set, true otherwise).
 // This data is static in nature (because the used ATN states are part of a static struct: the ATN).
-// Hence it can be shared between all C3 instances, however it dependes on the actual parser class (type).
-private class FollowSetsHolder {
-    var sets : MutableList<FollowSetWithPath> = LinkedList()
-    var combined : IntervalSet? = null
-
+// Hence it can be shared between all C3 instances, however it depends on the actual parser class (type).
+// Follow sets that depend on a semantic predicate must not be shared between collection runs, since the predicate
+// can evaluate differently in a later run.
+private class FollowSetsHolder(
+    val sets: List<FollowSetWithPath>,
+    val combined: IntervalSet,
+    val isExhaustive: Boolean,
+    val dependsOnPredicates: Boolean,
+) {
     override fun toString(): String {
-        return "FollowSetsHolder(sets=$sets, combined=$combined)"
+        return "FollowSetsHolder(sets=$sets, combined=$combined, isExhaustive=$isExhaustive, " +
+            "dependsOnPredicates=$dependsOnPredicates)"
     }
-
 }
-
-private typealias FollowSetsPerState = MutableMap<Int, FollowSetsHolder>
 
 // Token stream position info after a rule was processed.
 private typealias RuleEndStatus = MutableSet<Int>
 
-private data class PipelineEntry(val state: ATNState, val tokenIndex: Int, val callStack: MutableList<Int>, val transitions: List<Transition> = emptyList()) {
-    fun  updatedCallStack(): ParserStack {
-        return this.callStack.toList() + transitions.filter { it.target.stateType == ATNState.RULE_START }.map { it.target.ruleIndex }
-    }
-}
+private class PipelineEntry(val state: ATNState, val tokenListIndex: Int)
 
-interface TokensProvider {
-    fun tokens() : TokenList
-    fun tokensStartIndex() : Int
-    fun startRuleIndex() : Int
-}
-
-class ByListTokenProvider(val tokens: List<TokenKind>,
-                            val context: ParserRuleContext? = null) : TokensProvider {
-    override fun tokensStartIndex() = context?.start?.tokenIndex ?: 0
-
-    override fun tokens(): TokenList {
-        return tokens.toMutableList()
-    }
-
-    override fun startRuleIndex() = context?.ruleIndex ?: 0
-
-}
-
-class ByStreamTokenProvider(val tokenStream: TokenStream,
-                            val caretTokenIndex: Int,
-                            val context: ParserRuleContext? = null) : TokensProvider {
-    override fun tokensStartIndex() = context?.start?.tokenIndex ?: 0
-
-    override fun tokens(): TokenList {
-        val tokenStartIndex = tokensStartIndex()
-        tokenStream.seek(tokenStartIndex)
-        val tokens = LinkedList<Int>()
-        var offset = 1
-        var exit = false
-        while (!exit) {
-            val token = tokenStream.LT(offset++)
-            tokens.add(token.type)
-            if (token.tokenIndex >= caretTokenIndex || token.type == Token.EOF) {
-                exit = true
-            }
-        }
-        val currentIndex = tokenStream.index()
-        if (currentIndex == -1) {
-            throw RuntimeException("CurrentIndex should be not -1")
-        }
-        tokenStream.seek(currentIndex)
-        return tokens
-    }
-
-    override fun startRuleIndex() = context?.ruleIndex ?: 0
-
-}
-
-class ByParserClassTokenProvider<L: Lexer, P: Parser>(val lexerClass: Class<L>, val parserClass: Class<P>, val code: String) : TokensProvider {
-    override fun tokens(): TokenList {
-        val lexerConstructor = lexerClass.constructors.find { it.parameterCount == 1 && it.parameterTypes[0] == CharStream::class.java }!!
-        val charStream = ANTLRInputStream(ByteArrayInputStream(code.toByteArray(Charset.defaultCharset())))
-        val lexer = lexerConstructor.newInstance(charStream) as Lexer
-        val tokens = LinkedList<Int>()
-        val tokenStream = CommonTokenStream(lexer)
-        var offset = 1
-        var exit = false
-        while (!exit) {
-            val token = tokenStream.LT(offset++)
-            tokens.add(token.type)
-            if (token.type == Token.EOF) {
-                exit = true
-            }
-        }
-        return tokens
-    }
-
-    override fun tokensStartIndex() = 0
-
-    override fun startRuleIndex() = 0
-
-}
-
-typealias RuleKind = Int
-typealias ParserStack = List<RuleKind>
-typealias CompletionOption = Pair<TokenKind, ParserStack>
+private data class RuleWithStartToken(val startTokenIndex: Int, val ruleIndex: Int)
 
 // The main class for doing the collection process.
-class CodeCompletionCore(val atn: ATN, val vocabulary: Vocabulary, val ruleNames: Array<String>,
-                         val languageName : String,
-                         val predicatesEvaluator : Recognizer<*, *>? = null) {
+class CodeCompletionCore(private val parser: Parser) {
+
+    companion object {
+        // Follow sets are cached by parser class name. They are shared between all instances, and survive across
+        // collection runs. Follow sets that depend on semantic predicates are not cached here.
+        private val followSetsByATN =
+            ConcurrentHashMap<String, ConcurrentHashMap<Int, FollowSetsHolder>>()
+
+        private val atnStateTypeMap: List<String> = listOf(
+            "invalid",
+            "basic",
+            "rule start",
+            "block start",
+            "plus block start",
+            "star block start",
+            "token start",
+            "rule stop",
+            "block end",
+            "star loop back",
+            "star loop entry",
+            "plus loop back",
+            "loop end",
+        )
+
+        @JvmStatic
+        fun fromParser(parser: Parser): CodeCompletionCore {
+            return CodeCompletionCore(parser)
+        }
+    }
+
+    private val atn: ATN = parser.atn
+    private val vocabulary: Vocabulary = parser.vocabulary
+    private val ruleNames: Array<String> = parser.ruleNames
 
     // Debugging options. Print human readable ATN state and other info.
-    private var showResult = false                 // Not dependent on showDebugOutput. Prints the collected rules + tokens to terminal.
-    private var showDebugOutput = false            // Enables printing ATN state info to terminal.
-    private var debugOutputWithTransitions = false // Only relevant when showDebugOutput is true. Enables transition printing for a state.
-    private var showRuleStack = false              // Also depends on showDebugOutput. Enables call stack printing for each rule recursion.
+    var showResult = false                 // Not dependent on showDebugOutput. Prints the collected rules + tokens to terminal.
+    var showDebugOutput = false            // Enables printing ATN state info to terminal.
+    var debugOutputWithTransitions = false // Only relevant when showDebugOutput is true. Enables transition printing for a state.
+    var showRuleStack = false              // Also depends on showDebugOutput. Enables call stack printing for each rule recursion.
 
     fun enableDebug() {
         showResult = true
@@ -211,115 +180,196 @@ class CodeCompletionCore(val atn: ATN, val vocabulary: Vocabulary, val ruleNames
     }
 
     // Tailoring of the result.
-    private val ignoredTokens = HashSet<Int>()        // Tokens which should not appear in the candidates set.
-    private val preferredRules = HashSet<Int>()       // Rules which replace any candidate token they contain.
+    var ignoredTokens: MutableSet<TokenKind> = HashSet()   // Tokens which should not appear in the candidates set.
+    var preferredRules: MutableSet<RuleIndex> = HashSet()  // Rules which replace any candidate token they contain.
     // This allows to return descriptive rules (e.g. className, instead of ID/identifier).
 
-    private var tokens : TokenList = LinkedList()
-    private var statesProcessed = 0 // Used only for debugging
-    private var tokensProvider: TokensProvider? = null
+    // Specify if preferred rules should be translated top-down (higher index rule returns first) or
+    // bottom-up (lower index rule returns first).
+    var translateRulesTopDown = false
+
+    private var tokens: MutableList<Token> = ArrayList()
+    private var precedenceStack: MutableList<Int> = ArrayList()
+    private var statesProcessed = 0
+    private var tokenStartIndex = 0
+
+    private var timeout = 0L
+    private var isCancelledCallback: (() -> Boolean)? = null
+    private var timeoutStart = 0L
+    private var cancelled = false
 
     // A mapping of rule index + token stream position to end token positions.
     // A rule which has been visited before with the same input position will always produce the same output positions.
-    private val shortcutMap : MutableMap<Int, MutableMap<Int, RuleEndStatus>> = HashMap()
+    private val shortcutMap: MutableMap<Int, MutableMap<Int, RuleEndStatus>> = HashMap()
+
+    // Follow sets which depend on semantic predicates. They are only valid for the current collection run and are
+    // cleared at the start of the next one.
+    private val runFollowSets: MutableMap<Int, FollowSetsHolder> = HashMap()
+
+    // Set while collecting follow sets if a semantic predicate was evaluated.
+    private var followSetsUsePredicates = false
+
     private val candidates = CandidatesCollection()
-
-    companion object {
-        private val followSetsByATN: MutableMap<String, FollowSetsPerState> = HashMap()
-
-        fun fromParser(parser: Parser) = CodeCompletionCore(parser.atn, parser.vocabulary, parser.ruleNames, parser.javaClass.simpleName, parser)
-
-        fun <P: Parser> fromParserClass(parserClass: Class<P>) : CodeCompletionCore {
-            val atn = parserClass.getField("_ATN").get(null) as ATN
-            val vocabulary = parserClass.getField("VOCABULARY").get(null) as Vocabulary
-            val ruleNames = parserClass.getField("ruleNames").get(null) as Array<String>
-            return CodeCompletionCore(atn, vocabulary, ruleNames, parserClass.simpleName, null)
-        }
-    }
-
-    fun collectCandidates(tokenStream: TokenStream, caretTokenIndex: Int, context: ParserRuleContext? = null): CandidatesCollection {
-        return collectCandidates(ByStreamTokenProvider(tokenStream, caretTokenIndex, context))
-    }
 
     /**
      * This is the main entry point. The caret token index specifies the token stream index for the token which currently
      * covers the caret (or any other position you want to get code completion candidates for).
-     * Optionally you can pass in a parser rule context which limits the ATN walk to only that or called rules. This can significantly
-     * speed up the retrieval process but might miss some candidates (if they are outside of the given context).
+     * Optionally you can pass in a parser rule context which limits the ATN walk to only that or called rules. This can
+     * significantly speed up the retrieval process but might miss some candidates (if they are outside of the given
+     * context).
+     *
+     * @param caretTokenIndex The index of the token at the caret position.
+     * @param context An optional parser rule context to limit the search space.
+     * @param options Options to cancel the collection, either by a callback or after a timeout.
+     * @return The collection of completion candidates. If the collection was cancelled or timed out, its
+     *         [CandidatesCollection.isCancelled] flag is set and the candidates may be incomplete.
      */
-    fun collectCandidates(tokensProvider: TokensProvider): CandidatesCollection {
-        this.tokensProvider = tokensProvider
-        this.shortcutMap.clear()
-        this.candidates.clear()
-        this.statesProcessed = 0
+    @JvmOverloads
+    fun collectCandidates(caretTokenIndex: Int, context: ParserRuleContext? = null,
+        options: CollectCandidatesOptions? = null): CandidatesCollection {
+        resetCancellation(options)
 
-        this.tokens = tokensProvider.tokens()
+        shortcutMap.clear()
+        runFollowSets.clear()
+        candidates.clear()
+        statesProcessed = 0
+        precedenceStack = ArrayList()
 
-        val callStack: MutableList<Int> = LinkedList()
-        val startRule = tokensProvider.startRuleIndex()
-        this.processRule(this.atn.ruleToStartState[startRule], 0, callStack.toMutableList(), "")
+        tokenStartIndex = context?.start?.tokenIndex ?: 0
+        val tokenStream = parser.tokenStream
+        val bufferedStream = tokenStream as? BufferedTokenStream
 
-        if (this.showResult) {
-            println("States processed: $statesProcessed")
-            this.candidates.show(this.ruleNames, this.vocabulary)
+        tokens = ArrayList()
+        var offset = tokenStartIndex
+        while (true) {
+            // A buffered token stream fetches its tokens lazily, so a stream which was never read (or only
+            // partially) has no token at this index yet. Fetch it here.
+            if (bufferedStream != null && offset >= bufferedStream.size()) {
+                bufferedStream.fill()
+            }
+
+            val token = tokenStream.get(offset++)
+            if (token.channel == Token.DEFAULT_CHANNEL) {
+                tokens.add(token)
+
+                if (token.tokenIndex >= caretTokenIndex || token.type == Token.EOF) {
+                    break
+                }
+            }
+
+            // Do not check for the token index here, as we want to end with the first unhidden token on or after
+            // the caret.
+            if (token.type == Token.EOF) {
+                break
+            }
         }
 
-        return this.candidates
+        val callStack: MutableList<RuleWithStartToken> = ArrayList()
+        val startRule = context?.ruleIndex ?: 0
+        processRule(atn.ruleToStartState[startRule] as RuleStartState, 0, callStack, 0, 0)
+
+        // Follow lists are cached as part of the follow sets, so ignored tokens can only be removed when emitting the
+        // result. Replace the lists instead of mutating them to keep the cached follow sets intact.
+        for ((symbol, following) in candidates.tokens) {
+            var hasIgnoredTokens = false
+            for (token in following) {
+                if (ignoredTokens.contains(token)) {
+                    hasIgnoredTokens = true
+                    break
+                }
+            }
+
+            if (hasIgnoredTokens) {
+                candidates.tokens[symbol] = following.filter { !ignoredTokens.contains(it) }.toMutableList()
+            }
+        }
+
+        if (showResult) {
+            if (candidates.isCancelled) {
+                println("*** CANCELLED ***")
+            }
+
+            println("States processed: $statesProcessed")
+            candidates.show(ruleNames, vocabulary)
+        }
+
+        // The core reuses its collection for the next call, so hand out a snapshot that stays stable.
+        val result = CandidatesCollection()
+        result.isCancelled = candidates.isCancelled
+        for ((token, following) in candidates.tokens) {
+            result.tokens[token] = following.toMutableList()
+        }
+        for ((ruleIndex, rule) in candidates.rules) {
+            result.rules[ruleIndex] = CandidateRule(rule.startTokenIndex, rule.ruleList.toMutableList())
+        }
+        for ((token, stack) in candidates.tokensContext) {
+            result.tokensContext[token] = stack.toList()
+        }
+
+        return result
     }
 
     /**
      * Check if the predicate associated with the given transition evaluates to true.
      */
     private fun checkPredicate(transition: PredicateTransition): Boolean {
-        if (this.predicatesEvaluator == null) {
-            throw IllegalStateException("Cannot evaluate predicates because no predicates evaluator was specified")
-        }
-        return transition.predicate.eval(this.predicatesEvaluator, ParserRuleContext.EMPTY)
+        return transition.predicate.eval(parser, ParserRuleContext.EMPTY)
     }
 
-    private val myl = LinkedList<String>()
+    /**
+     * Checks whether the current run was cancelled by the caller or has timed out. Once a run is cancelled, the
+     * check keeps returning true.
+     */
+    private fun checkCancelled(includeTimeout: Boolean): Boolean {
+        if (cancelled) {
+            return true
+        }
+
+        if (isCancelledCallback?.invoke() == true
+            || (includeTimeout && timeout > 0 && System.nanoTime() - timeoutStart > timeout * 1_000_000.0)) {
+            cancelled = true
+            candidates.isCancelled = true
+        }
+
+        return cancelled
+    }
 
     /**
-     * Walks the rule chain upwards to see if that matches any of the preferred rules.
-     * If found, that rule is added to the collection candidates and true is returned.
+     * Prepares the cancellation state for a new run.
      */
-    private fun translateToRuleIndex(ruleStack: RuleList): Boolean {
-        if (this.preferredRules.size == 0) {
+    private fun resetCancellation(options: CollectCandidatesOptions?) {
+        timeout = options?.timeout ?: 0
+        isCancelledCallback = options?.isCancelled
+        timeoutStart = System.nanoTime()
+        cancelled = false
+        candidates.isCancelled = false
+    }
+
+    /**
+     * Walks the rule chain upwards or downwards (depending on [translateRulesTopDown]) to see if that matches any of
+     * the preferred rules. If found, that rule is added to the collection candidates and true is returned.
+     */
+    private fun translateStackToRuleIndex(ruleWithStartTokenList: List<RuleWithStartToken>): Boolean {
+        if (preferredRules.isEmpty()) {
             return false
         }
 
-        // Loop over the rule stack from highest to lowest rule level. This way we properly handle the higher rule
-        // if it contains a lower one that is also a preferred rule.
-
-        for (i in ruleStack.indices) {
-            if (this.preferredRules.contains(ruleStack[i])) {
-                // Add the rule to our candidates list along with the current rule path,
-                // but only if there isn't already an entry like that.
-                var path = ruleStack.subList(0, i)
-                var addNew = true
-                for (rule in this.candidates.rules) {
-                    if (rule.key != ruleStack[i] || rule.value.size != path.size)
-                        continue
-                    // Found an entry for this rule. Same path? If so don't add a new (duplicate) entry.
-                    var found = false
-                    path.forEachIndexed { j, v -> if (v == rule.value[j]) found = true }
-                    if (found) {
-                        addNew = false
-                        break
-                    }
+        // Change the direction we iterate over the rule stack.
+        if (translateRulesTopDown) {
+            // Loop over the rule stack from lowest to highest rule level. This will prioritize a lower preferred rule
+            // if it is a child of a higher one that is also a preferred rule.
+            for (i in ruleWithStartTokenList.indices.reversed()) {
+                if (translateToRuleIndex(i, ruleWithStartTokenList)) {
+                    return true
                 }
-
-                if (addNew) {
-                    this.candidates.rules[ruleStack[i]] = path
-                    if (this.showDebugOutput) {
-                        println("=====> collected: ${this.ruleNames[i]}")
-                        myl.add(this.ruleNames[i])
-                        if (myl.filter { it == this.ruleNames[i] }.size > 10) {
-                            throw RuntimeException("LOOP")
-                        }
-                    }
+            }
+        } else {
+            // Loop over the rule stack from highest to lowest rule level. This will prioritize a higher preferred rule
+            // if it contains a lower one that is also a preferred rule.
+            for (i in ruleWithStartTokenList.indices) {
+                if (translateToRuleIndex(i, ruleWithStartTokenList)) {
+                    return true
                 }
-                return true
             }
         }
 
@@ -327,31 +377,71 @@ class CodeCompletionCore(val atn: ATN, val vocabulary: Vocabulary, val ruleNames
     }
 
     /**
+     * Given the index of a rule from a rule chain, check if that matches any of the preferred rules. If it matches,
+     * that rule is added to the collection candidates and true is returned.
+     */
+    private fun translateToRuleIndex(i: Int, ruleWithStartTokenList: List<RuleWithStartToken>): Boolean {
+        val ruleWithStartToken = ruleWithStartTokenList[i]
+        val ruleIndex = ruleWithStartToken.ruleIndex
+        if (!preferredRules.contains(ruleIndex)) {
+            return false
+        }
+
+        // Add the rule to our candidates list along with the current rule path,
+        // but only if there isn't already an entry like that.
+        val path = ruleWithStartTokenList.subList(0, i).map { it.ruleIndex }.toMutableList()
+        var addNew = true
+        for ((candidateRuleIndex, candidate) in candidates.rules) {
+            if (candidateRuleIndex != ruleIndex || candidate.ruleList.size != path.size) {
+                continue
+            }
+
+            // Found an entry for this rule. Same path? If so don't add a new (duplicate) entry.
+            var samePath = true
+            for (j in path.indices) {
+                if (path[j] != candidate.ruleList[j]) {
+                    samePath = false
+                    break
+                }
+            }
+            if (samePath) {
+                addNew = false
+                break
+            }
+        }
+
+        if (addNew) {
+            candidates.rules[ruleIndex] = CandidateRule(ruleWithStartToken.startTokenIndex, path)
+            if (showDebugOutput) {
+                println("=====> collected: ${ruleNames[ruleIndex]}")
+            }
+        }
+
+        return true
+    }
+
+    /**
      * This method follows the given transition and collects all symbols within the same rule that directly follow it
      * without intermediate transitions to other rules and only if there is a single symbol for a transition.
      */
     private fun getFollowingTokens(transition: Transition): TokenList {
-        val result = LinkedList<Int>()
+        val result: TokenList = ArrayList()
 
-        val pipeline: MutableList<ATNState> = LinkedList<ATNState>()
+        val pipeline: MutableList<ATNState> = ArrayList()
         pipeline.add(transition.target)
 
-        while (pipeline.size > 0) {
+        while (pipeline.isNotEmpty()) {
             val state = pipeline.removeAt(pipeline.size - 1)
 
-            state.transitions
-                    .filter { it.serializationType == Transition.ATOM }
-                    .forEach {
-                        if (!it.isEpsilon) {
-                            val list = it.label().toList()
-                            if (list.size == 1 && !this.ignoredTokens.contains(list[0])) {
-                                result.push(list[0]);
-                                pipeline.add(it.target);
-                            }
-                        } else {
-                            pipeline.add(it.target)
-                        }
+            for (outgoing in state.transitions) {
+                if (outgoing.serializationType == Transition.ATOM) {
+                    val label = outgoing.label()
+                    if (label != null && label.size() == 1) {
+                        result.add(label.minElement)
+                        pipeline.add(outgoing.target)
                     }
+                }
+            }
         }
 
         return result
@@ -360,133 +450,131 @@ class CodeCompletionCore(val atn: ATN, val vocabulary: Vocabulary, val ruleNames
     /**
      * Entry point for the recursive follow set collection function.
      */
-    private fun determineFollowSets(start: ATNState, stop: ATNState): MutableList<FollowSetWithPath> {
-        val result: MutableList<FollowSetWithPath> = LinkedList()
-        val seen: MutableSet<ATNState> = HashSet()
-        val ruleStack: MutableList<Int> = LinkedList()
-        this.collectFollowSets(start, stop, result, seen, ruleStack)
+    private fun determineFollowSets(start: ATNState, stop: ATNState): FollowSetsHolder {
+        val sets = ArrayList<FollowSetWithPath>()
+        val stateStack = ArrayList<ATNState>()
+        val ruleStack = ArrayList<Int>()
+        followSetsUsePredicates = false
+        val isExhaustive = collectFollowSets(start, stop, sets, stateStack, ruleStack)
 
-        return result
+        // Sets are split by path to allow translating them to preferred rules. But for quick hit tests
+        // it is also useful to have a set with all symbols combined.
+        val combined = IntervalSet()
+        for (set in sets) {
+            combined.addAll(set.intervals)
+        }
+
+        return FollowSetsHolder(sets, combined, isExhaustive, followSetsUsePredicates)
     }
 
     /**
      * Collects possible tokens which could be matched following the given ATN state. This is essentially the same
      * algorithm as used in the LL1Analyzer class, but here we consider predicates also and use no parser rule context.
+     *
+     * Returns true if the follow set is exhaustive, i.e. we terminated before the rule end was reached, so no
+     * subsequent rules could add tokens.
      */
-    private fun collectFollowSets(s: ATNState, stopState: ATNState, followSets: MutableList<FollowSetWithPath>, seen: MutableSet<ATNState>, ruleStack: MutableList<Int>) {
+    private fun collectFollowSets(s: ATNState, stopState: ATNState, followSets: MutableList<FollowSetWithPath>,
+        stateStack: MutableList<ATNState>, ruleStack: MutableList<Int>): Boolean {
 
-        if (seen.contains(s)) {
-            return
+        if (stateStack.any { it === s }) {
+            return true
+        }
+        stateStack.add(s)
+
+        if (s === stopState || s.stateType == ATNState.RULE_STOP) {
+            stateStack.removeAt(stateStack.size - 1)
+
+            return false
         }
 
-        seen.add(s)
-
-        if (s == stopState || s.stateType == ATNState.RULE_STOP) {
-            val set = FollowSetWithPath()
-            set.intervals = IntervalSet.of(Token.EPSILON)
-            set.path = LinkedList(ruleStack)
-            followSets.add(set)
-            return
-        }
-
+        var isExhaustive = true
         for (transition in s.transitions) {
-            if (transition.serializationType == Transition.RULE) {
-                val ruleTransition: RuleTransition = transition as RuleTransition
-                if (ruleStack.indexOf(ruleTransition.target.ruleIndex) != -1) {
+            if (transition is RuleTransition) {
+                if (ruleStack.contains(transition.target.ruleIndex)) {
                     continue
                 }
 
-                ruleStack.add(ruleTransition.target.ruleIndex);
-                this.collectFollowSets(transition.target, stopState, followSets, seen, ruleStack);
-                ruleStack.pop()
+                ruleStack.add(transition.target.ruleIndex)
+                val ruleFollowSetsIsExhaustive = collectFollowSets(
+                    transition.target, stopState, followSets, stateStack, ruleStack)
+                ruleStack.removeAt(ruleStack.size - 1)
 
-            } else if (transition.serializationType == Transition.PREDICATE) {
-                if (this.checkPredicate(transition as PredicateTransition))
-                    this.collectFollowSets(transition.target, stopState, followSets, seen, ruleStack);
+                // If the subrule had an epsilon transition to the rule end, the tokens added to
+                // the follow set are non-exhaustive and we should continue processing subsequent transitions post-rule.
+                if (!ruleFollowSetsIsExhaustive) {
+                    val nextStateFollowSetsIsExhaustive = collectFollowSets(
+                        transition.followState, stopState, followSets, stateStack, ruleStack)
+                    isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
+                }
+            } else if (transition is PredicateTransition) {
+                followSetsUsePredicates = true
+                if (checkPredicate(transition)) {
+                    val nextStateFollowSetsIsExhaustive = collectFollowSets(
+                        transition.target, stopState, followSets, stateStack, ruleStack)
+                    isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
+                }
             } else if (transition.isEpsilon) {
-                this.collectFollowSets(transition.target, stopState, followSets, seen, ruleStack);
+                val nextStateFollowSetsIsExhaustive = collectFollowSets(
+                    transition.target, stopState, followSets, stateStack, ruleStack)
+                isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
             } else if (transition.serializationType == Transition.WILDCARD) {
-                val set = FollowSetWithPath()
-                set.intervals = IntervalSet.of(Token.MIN_USER_TOKEN_TYPE, this.atn.maxTokenType);
-                set.path = LinkedList(ruleStack)
+                val set = FollowSetWithPath(IntervalSet.of(Token.MIN_USER_TOKEN_TYPE, atn.maxTokenType))
+                set.path = ruleStack.toMutableList()
                 followSets.add(set)
             } else {
                 var label = transition.label()
-                if (label.intervals.isNotEmpty()) {
+                if (label != null && label.size() > 0) {
                     if (transition.serializationType == Transition.NOT_SET) {
-                        label = label.complement(IntervalSet.of(Token.MIN_USER_TOKEN_TYPE, this.atn.maxTokenType));
+                        label = label.complement(Token.MIN_USER_TOKEN_TYPE, atn.maxTokenType)
                     }
-                    val set = FollowSetWithPath()
-                    set.intervals = label;
-                    set.path = LinkedList(ruleStack)
-                    set.following = this.getFollowingTokens(transition)
+                    val set = FollowSetWithPath(label)
+                    set.path = ruleStack.toMutableList()
+                    set.following = getFollowingTokens(transition)
                     followSets.add(set)
                 }
             }
         }
-    }
+        stateStack.removeAt(stateStack.size - 1)
 
-    private fun setsPerState(): FollowSetsPerState {
-        var setsPerState = CodeCompletionCore.followSetsByATN[languageName]
-        if (setsPerState == null) {
-            setsPerState = HashMap()
-            CodeCompletionCore.followSetsByATN[languageName] = setsPerState
-        }
-        return setsPerState
-    }
-
-    private fun followSets(startState: ATNState): FollowSetsHolder {
-        val setsPerState = setsPerState()
-        var followSets = setsPerState[startState.stateNumber]
-        if (followSets == null) {
-            followSets = FollowSetsHolder()
-            setsPerState[startState.stateNumber] = followSets
-            val stop = this.atn.ruleToStopState[startState.ruleIndex]
-            followSets.sets = this.determineFollowSets(startState, stop)
-
-            // Sets are split by path to allow translating them to preferred rules. But for quick hit tests
-            // it is also useful to have a set with all symbols combined.
-            val combined = IntervalSet()
-            for (set in followSets.sets) {
-                combined.addAll(set.intervals)
-            }
-            followSets.combined = combined
-        }
-        return followSets
-    }
-
-    private data class PathDescription(val initialState: ATNState, val transitions: List<ATNState> = emptyList()) {
-        fun follow(transition: Transition): CodeCompletionCore.PathDescription {
-            return PathDescription(initialState, transitions + listOf(transition.target))
-        }
-
-        fun  followState(state: ATNState): CodeCompletionCore.PathDescription {
-            return PathDescription(initialState, transitions + listOf(state))
-        }
+        return isExhaustive
     }
 
     /**
-     * Walks the ATN for a single rule only. It returns the token stream position for each path that could be matched in this rule.
+     * Walks the ATN for a single rule only. It returns the token stream position for each path that could be matched
+     * in this rule.
      * The result can be empty in case we hit only non-epsilon transitions that didn't match the current input or if we
      * hit the caret position.
+     *
+     * @param startState The start state.
+     * @param tokenListIndex The token index we are currently at.
+     * @param callStack The stack that indicates where in the ATN we are currently.
+     * @param precedence The current precedence level.
+     * @param indentation A value to determine the current indentation when doing debug prints.
+     * @return The set of token stream indexes (which depend on the ways that had to be taken).
      */
-    private fun processRule(startState: ATNState, tokenIndex: Int, callStack: MutableList<Int>, _indentation: String,
-                            pathDescription: PathDescription = PathDescription(startState)) : RuleEndStatus {
-        //println("PROCESSRULE state=${startState} tokenIndex=$tokenIndex callStack=$callStack")
-        var indentation : String = _indentation
+    private fun processRule(startState: RuleStartState, tokenListIndex: Int,
+        callStack: MutableList<RuleWithStartToken>, precedence: Int, indentation: Int): RuleEndStatus {
+
+        // Cancelled by the caller or timed out?
+        if (checkCancelled(true)) {
+            return HashSet()
+        }
+
         // Start with rule specific handling before going into the ATN walk.
 
         // Check first if we've taken this path with the same input before.
-        var positionMap = this.shortcutMap[startState.ruleIndex]
+        var positionMap = shortcutMap[startState.ruleIndex]
         if (positionMap == null) {
             positionMap = HashMap()
-            this.shortcutMap[startState.ruleIndex] = positionMap
+            shortcutMap[startState.ruleIndex] = positionMap
         } else {
-            if (positionMap.contains(tokenIndex)) {
-                if (this.showDebugOutput) {
+            if (positionMap.containsKey(tokenListIndex)) {
+                if (showDebugOutput) {
                     println("=====> shortcut")
                 }
-                return positionMap[tokenIndex]!!
+
+                return positionMap.getValue(tokenListIndex)
             }
         }
 
@@ -499,254 +587,287 @@ class CodeCompletionCore(val atn: ATN, val vocabulary: Vocabulary, val ruleNames
         // 3) We get this lookup for free with any 2nd or further visit of the same rule, which often happens
         //    in non trivial grammars, especially with (recursive) expressions and of course when invoking code completion
         //    multiple times.
-        val followSets = followSets(startState)
+        val setsPerState = followSetsByATN.computeIfAbsent(parser.javaClass.name) {
+            ConcurrentHashMap<Int, FollowSetsHolder>()
+        }
 
-        callStack.push(startState.ruleIndex)
+        val followSets = setsPerState[startState.stateNumber]
+            ?: runFollowSets[startState.stateNumber]
+            ?: determineFollowSets(startState, atn.ruleToStopState[startState.ruleIndex]).also {
+                if (it.dependsOnPredicates) {
+                    runFollowSets[startState.stateNumber] = it
+                } else {
+                    setsPerState[startState.stateNumber] = it
+                }
+            }
 
-        var currentSymbol = this.tokens[tokenIndex]
+        // Get the token index where our rule starts from our (possibly filtered) token list.
+        val startTokenIndex = tokens[tokenListIndex].tokenIndex
+        callStack.add(RuleWithStartToken(startTokenIndex, startState.ruleIndex))
 
-        if (tokenIndex >= this.tokens.size - 1) { // At caret?
-            if (this.preferredRules.contains(startState.ruleIndex)) {
+        if (tokenListIndex >= tokens.size - 1) { // At caret?
+            if (preferredRules.contains(startState.ruleIndex)) {
                 // No need to go deeper when collecting entries and we reach a rule that we want to collect anyway.
-                this.translateToRuleIndex(callStack)
+                translateStackToRuleIndex(callStack)
             } else {
                 // Convert all follow sets to either single symbols or their associated preferred rule and add
                 // the result to our candidates list.
                 for (set in followSets.sets) {
-                    val fullPath = LinkedList(callStack)
-                    fullPath.addAll(set.path)
-                    if (!this.translateToRuleIndex(fullPath)) {
-                        for (symbol in set.intervals!!.toList()) {
-                            if (!this.ignoredTokens.contains(symbol)) {
-                                if (this.showDebugOutput) {
-                                    println("=====> collected: ${this.vocabulary.getDisplayName(symbol)}")
+                    val fullPath = callStack.toMutableList()
+
+                    // Rules derived from our follow set will always start at the same token as our current rule.
+                    val followSetPath = set.path.map { RuleWithStartToken(startTokenIndex, it) }
+                    fullPath.addAll(followSetPath)
+
+                    if (!translateStackToRuleIndex(fullPath)) {
+                        val context = fullPath.map { it.ruleIndex }
+                        for (symbol in set.intervals.toList()) {
+                            if (!ignoredTokens.contains(symbol)) {
+                                if (showDebugOutput) {
+                                    println("=====> collected: ${vocabulary.getDisplayName(symbol)}")
                                 }
-                                if (!this.candidates.tokens.contains(symbol)) {
-                                    this.candidates.recordToken(symbol, set.following, callStack.toMutableList() + set.path) // Following is empty if there is more than one entry in the set.
+                                if (!candidates.tokens.containsKey(symbol)) {
+                                    // Following is empty if there is more than one entry in the set.
+                                    candidates.tokens[symbol] = set.following
                                 } else {
                                     // More than one following list for the same symbol.
-                                    if (this.candidates.tokens[symbol] != set.following) {
-                                        this.candidates.recordToken(symbol, LinkedList(), callStack.toMutableList() + set.path)
+                                    if (candidates.tokens[symbol] !== set.following) {
+                                        candidates.tokens[symbol] = ArrayList()
                                     }
                                 }
+                                candidates.tokensContext[symbol] = context
                             }
                         }
                     }
                 }
             }
 
-            callStack.pop()
-            //println("POPPING FROM CALLSTACK A $callStack")
-            return result
+            if (!followSets.isExhaustive) {
+                // If we're at the caret but the follow sets is non-exhaustive (empty or all tokens are optional),
+                // we should continue to collect tokens following this rule.
+                result.add(tokenListIndex)
+            }
 
+            callStack.removeAt(callStack.size - 1)
+
+            return result
         } else {
             // Process the rule if we either could pass it without consuming anything (epsilon transition)
             // or if the current input symbol will be matched somewhere after this entry point.
             // Otherwise stop here.
-            if (!followSets.combined!!.contains(Token.EPSILON) && !followSets.combined!!.contains(currentSymbol)) {
-                callStack.pop()
-                //println("POPPING FROM CALLSTACK B $callStack")
+            val currentSymbol = tokens[tokenListIndex].type
+            if (followSets.isExhaustive && !followSets.combined.contains(currentSymbol)) {
+                callStack.removeAt(callStack.size - 1)
+
                 return result
             }
         }
 
+        if (startState.isLeftRecursiveRule) {
+            precedenceStack.add(precedence)
+        }
+
         // The current state execution pipeline contains all yet-to-be-processed ATN states in this rule.
         // For each such state we store the token index + a list of rules that lead to it.
-        val statePipeline = LinkedList<PipelineEntry>()
-        var currentEntry : PipelineEntry?
+        val statePipeline = ArrayDeque<PipelineEntry>()
+        val visitedStates = HashSet<Long>()
+        val tokenStride = tokens.size.toLong()
 
         // Bootstrap the pipeline.
-        statePipeline.push(PipelineEntry(startState, tokenIndex, callStack.toMutableList()))
+        statePipeline.addLast(PipelineEntry(startState, tokenListIndex))
 
-        val processed = LinkedList<PipelineEntry>()
-        pipelineLoop@ while (statePipeline.isNotEmpty()) {
-            if (statePipeline.size > 1000) {
-                throw RuntimeException("State pipeline way too big")
+        while (statePipeline.isNotEmpty()) {
+            if (checkCancelled(false)) {
+                return HashSet()
             }
-            currentEntry = statePipeline.pop()
 
-            if (processed.contains(currentEntry)) {
+            val currentEntry = statePipeline.removeLast()
+
+            // Different ATN paths can reach the same state at the same token index (for example in nested loops),
+            // and all of them would continue identically. Process each such pair only once to avoid exponential
+            // walks on ambiguous loops.
+            val stateKey = currentEntry.state.stateNumber.toLong() * tokenStride + currentEntry.tokenListIndex
+            if (visitedStates.contains(stateKey)) {
                 continue
-            } else {
-                processed.add(currentEntry)
             }
-            ++this.statesProcessed
+            visitedStates.add(stateKey)
 
-            currentSymbol = this.tokens[currentEntry.tokenIndex]
+            ++statesProcessed
 
-            val atCaret = currentEntry!!.tokenIndex >= this.tokens.size - 1
-            if (this.showDebugOutput) {
-                this.printDescription(indentation, currentEntry.state, this.generateBaseDescription(currentEntry.state), currentEntry.tokenIndex)
-                if (this.showRuleStack) {
-                    this.printRuleState(currentEntry.callStack)
+            val currentSymbol = tokens[currentEntry.tokenListIndex].type
+            val atCaret = currentEntry.tokenListIndex >= tokens.size - 1
+            if (showDebugOutput) {
+                printDescription(indentation, currentEntry.state, generateBaseDescription(currentEntry.state),
+                    currentEntry.tokenListIndex)
+                if (showRuleStack) {
+                    printRuleState(callStack)
                 }
             }
 
-            //println("  Processing Pipeline Entry ${currentEntry.state} ${currentEntry.state.stateType} ${currentEntry.state.describe(ruleNames)} ${currentEntry.transitions}")
-
-            val myPathDescription = if (currentEntry.state.stateType == ATNState.RULE_START) pathDescription.followState(currentEntry.state) else pathDescription
-
-            when (currentEntry.state.stateType) {
-                ATNState.RULE_START -> { // Happens only for the first state in this rule, not subrules.
-                    indentation += "  "
-                }
-                ATNState.RULE_STOP -> {
-                    // Record the token index we are at, to report it to the caller.
-                    result.add(currentEntry.tokenIndex)
-                    continue@pipelineLoop
-                }
+            if (currentEntry.state.stateType == ATNState.RULE_STOP) {
+                // Record the token index we are at, to report it to the caller.
+                result.add(currentEntry.tokenListIndex)
+                continue
             }
 
-            val transitions = currentEntry.state.transitions
-            myFor@ for (transition in transitions) {
-                //println("    transition ${transition.serializationType}")
-                when (transition.serializationType) {
-                    Transition.RULE -> {
-                        val endStatus = this.processRule(transition.target, currentEntry.tokenIndex, currentEntry.callStack.toMutableList(), indentation,
-                                myPathDescription.follow(transition))
-                        for (position in endStatus) {
-                           statePipeline.push(PipelineEntry((transition as RuleTransition).followState, position, currentEntry.callStack.toMutableList(),
-                                   currentEntry.transitions + listOf(transition)))
-                        }
+            // We simulate here the same precedence handling as the parser does, which uses hard coded values.
+            // For rules that are not left recursive this value is ignored (since there is no precedence transition).
+            for (transition in currentEntry.state.transitions) {
+                if (transition is RuleTransition) {
+                    val target = transition.target
+                    if (target !is RuleStartState) {
+                        throw IllegalStateException("Rule transition target is not a rule start state.")
+                    }
+                    val endStatus = processRule(target, currentEntry.tokenListIndex, callStack,
+                        transition.precedence, indentation + 1)
+                    if (cancelled) {
+                        return HashSet()
                     }
 
-                    Transition.PREDICATE -> {
-                        if (this.checkPredicate(transition as PredicateTransition)) {
-                            statePipeline.push(PipelineEntry(transition.target, currentEntry.tokenIndex, currentEntry.callStack.toMutableList(),
-                                    currentEntry.transitions + listOf(transition)))
+                    for (position in endStatus) {
+                        statePipeline.addLast(PipelineEntry(transition.followState, position))
+                    }
+                } else if (transition is PredicateTransition) {
+                    if (checkPredicate(transition)) {
+                        statePipeline.addLast(PipelineEntry(transition.target, currentEntry.tokenListIndex))
+                    }
+                } else if (transition is PrecedencePredicateTransition) {
+                    if (transition.precedence >= precedenceStack[precedenceStack.size - 1]) {
+                        statePipeline.addLast(PipelineEntry(transition.target, currentEntry.tokenListIndex))
+                    }
+                } else if (transition.serializationType == Transition.WILDCARD) {
+                    if (atCaret) {
+                        if (!translateStackToRuleIndex(callStack)) {
+                            val context = callStack.map { it.ruleIndex }
+                            for (token in IntervalSet.of(Token.MIN_USER_TOKEN_TYPE, atn.maxTokenType).toList()) {
+                                if (!ignoredTokens.contains(token)) {
+                                    candidates.tokens[token] = ArrayList()
+                                    candidates.tokensContext[token] = context
+                                }
+                            }
                         }
+                    } else {
+                        statePipeline.addLast(PipelineEntry(transition.target, currentEntry.tokenListIndex + 1))
+                    }
+                } else {
+                    if (transition.isEpsilon) {
+                        // Jump over simple states with a single outgoing epsilon transition.
+                        statePipeline.addLast(PipelineEntry(transition.target, currentEntry.tokenListIndex))
+                        continue
                     }
 
-                    Transition.WILDCARD -> {
+                    var set = transition.label()
+                    if (set != null && set.size() > 0) {
+                        if (transition.serializationType == Transition.NOT_SET) {
+                            set = set.complement(Token.MIN_USER_TOKEN_TYPE, atn.maxTokenType)
+                        }
+
                         if (atCaret) {
-                            if (!this.translateToRuleIndex(currentEntry.callStack)) {
-                                IntervalSet.of(Token.MIN_USER_TOKEN_TYPE, this.atn.maxTokenType).toList()
-                                        .filterNot { this.ignoredTokens.contains(it) }
-                                        .forEach {
-                                            this.candidates.recordToken(it, LinkedList(), currentEntry!!.updatedCallStack())
+                            if (!translateStackToRuleIndex(callStack)) {
+                                val list = set.toList()
+                                val hasTokenSequence = list.size == 1
+                                val context = callStack.map { it.ruleIndex }
+                                for (symbol in list) {
+                                    if (!ignoredTokens.contains(symbol)) {
+                                        if (showDebugOutput) {
+                                            println("=====> collected: ${vocabulary.getDisplayName(symbol)}")
                                         }
-                            }
-                        } else {
-                            statePipeline.push(PipelineEntry(transition.target, currentEntry.tokenIndex + 1, currentEntry.callStack.toMutableList(), currentEntry.transitions + listOf(transition) ))
-                        }
-                    }
 
-                    else -> {
-                        if (transition.isEpsilon) {
-                            // Jump over simple states with a single outgoing epsilon transition.
-                            statePipeline.push(PipelineEntry(transition.target, currentEntry.tokenIndex, currentEntry.callStack.toMutableList(), currentEntry.transitions + listOf(transition)))
-                            continue@myFor
-                        }
-
-                        var set = transition.label()
-                        if (set.intervals.isNotEmpty()) {
-                            if (transition.serializationType == Transition.NOT_SET) {
-                                set = set.complement(IntervalSet.of(Token.MIN_USER_TOKEN_TYPE, this.atn.maxTokenType))
-                            }
-                            //println("    transition atCaret? $atCaret tokenIndex ${currentEntry!!.tokenIndex} tokens ${tokens}")
-                            if (atCaret) {
-                                if (!this.translateToRuleIndex(currentEntry.callStack)) {
-                                    val list = set.toList()
-                                    val addFollowing = list.size == 1
-                                    for (symbol in list) {
-                                        if (!this.ignoredTokens.contains(symbol)) {
-                                            if (this.showDebugOutput)
-                                                println("=====> collected: ${this.vocabulary.getDisplayName(symbol)}")
-
-                                            if (addFollowing) {
-                                                this.candidates.recordToken(symbol, this.getFollowingTokens(transition), currentEntry.updatedCallStack())
-                                            } else {
-                                                this.candidates.recordToken(symbol, LinkedList(), currentEntry.updatedCallStack())
-                                            }
+                                        val followingTokens = if (hasTokenSequence) {
+                                            getFollowingTokens(transition)
+                                        } else {
+                                            ArrayList()
                                         }
+                                        if (!candidates.tokens.containsKey(symbol)) {
+                                            candidates.tokens[symbol] = followingTokens
+                                        } else {
+                                            candidates.tokens[symbol] = longestCommonPrefix(followingTokens,
+                                                candidates.tokens.getValue(symbol))
+                                        }
+                                        candidates.tokensContext[symbol] = context
                                     }
                                 }
-                            } else {
-                                if (set.contains(currentSymbol)) {
-                                    if (this.showDebugOutput) {
-                                        println("=====> consumed: ${this.vocabulary.getDisplayName(currentSymbol)}")
-                                    }
-                                    statePipeline.push(PipelineEntry(transition.target, currentEntry.tokenIndex + 1, currentEntry.callStack.toMutableList(), currentEntry.transitions + listOf(transition) ))
-                                }
                             }
+                        } else if (set.contains(currentSymbol)) {
+                            if (showDebugOutput) {
+                                println("=====> consumed: ${vocabulary.getDisplayName(currentSymbol)}")
+                            }
+
+                            statePipeline.addLast(PipelineEntry(transition.target, currentEntry.tokenListIndex + 1))
                         }
                     }
                 }
             }
         }
 
-        callStack.pop()
+        callStack.removeAt(callStack.size - 1)
+        if (startState.isLeftRecursiveRule) {
+            precedenceStack.removeAt(precedenceStack.size - 1)
+        }
 
         // Cache the result, for later lookup to avoid duplicate walks.
-        positionMap[tokenIndex] = result
+        positionMap[tokenListIndex] = result
 
         return result
     }
 
-    private val atnStateTypeMap: List<String> = listOf(
-        "invalid",
-        "basic",
-        "rule start",
-        "block start",
-        "plus block start",
-        "star block start",
-        "token start",
-        "rule stop",
-        "block end",
-        "star loop back",
-        "star loop entry",
-        "plus loop back",
-        "loop end"
-    )
-
     private fun generateBaseDescription(state: ATNState): String {
-        val stateValue = if (state.stateNumber == ATNState.INVALID_STATE_NUMBER) "Invalid" else state.stateNumber.toString()
-        return "[$stateValue ${this.atnStateTypeMap[state.stateType]}] in ${this.ruleNames[state.ruleIndex]}"
+        val stateValue = if (state.stateNumber == ATNState.INVALID_STATE_NUMBER) {
+            "Invalid"
+        } else {
+            state.stateNumber.toString()
+        }
+        val typeName = atnStateTypeMap[state.stateType]
+
+        return "[$stateValue $typeName] in ${ruleNames[state.ruleIndex]}"
     }
 
-    private fun printDescription(currentIndent: String, state: ATNState, baseDescription: String, tokenIndex: Int) {
-        var output = currentIndent
+    private fun printDescription(indentation: Int, state: ATNState, baseDescription: String, tokenIndex: Int) {
+        val indent = "  ".repeat(indentation)
+        var output = indent
 
         var transitionDescription = ""
-        if (this.debugOutputWithTransitions) {
+        if (debugOutputWithTransitions) {
             for (transition in state.transitions) {
                 var labels = ""
                 val symbols: List<Int> = transition.label()?.toList() ?: emptyList()
                 if (symbols.size > 2) {
                     // Only print start and end symbols to avoid large lists in debug output.
-                    labels = this.vocabulary.getDisplayName(symbols[0]) + "src/test " + this.vocabulary.getDisplayName(symbols[symbols.size - 1])
+                    labels = vocabulary.getDisplayName(symbols[0]) + " .. " +
+                        vocabulary.getDisplayName(symbols[symbols.size - 1])
                 } else {
                     for (symbol in symbols) {
                         if (labels.isNotEmpty()) {
                             labels += ", "
                         }
-                        labels += this.vocabulary.getDisplayName(symbol)
+                        labels += vocabulary.getDisplayName(symbol)
                     }
                 }
                 if (labels.isEmpty()) {
                     labels = "ε"
                 }
-                transitionDescription += "\n" + currentIndent + "\t(" + labels + ") " + "[" + transition.target.stateNumber + " " +
-                        this.atnStateTypeMap[transition.target.stateType] + "] in " + this.ruleNames[transition.target.ruleIndex]
+                transitionDescription += "\n$indent\t($labels) [${transition.target.stateNumber} " +
+                    "${atnStateTypeMap[transition.target.stateType]}] in ${ruleNames[transition.target.ruleIndex]}"
             }
         }
 
-        if (tokenIndex >= this.tokens.size - 1) {
-            output += "<<${this.tokensProvider!!.tokensStartIndex()}$tokenIndex>> "
+        if (tokenIndex >= tokens.size - 1) {
+            output += "<<${tokenStartIndex + tokenIndex}>> "
         } else {
-            output += "<${this.tokensProvider!!.tokensStartIndex()}$tokenIndex> "
+            output += "<${tokenStartIndex + tokenIndex}> "
         }
         println(output + "Current state: " + baseDescription + transitionDescription)
     }
 
-    private fun printRuleState(stack: List<Int>) {
+    private fun printRuleState(stack: List<RuleWithStartToken>) {
         if (stack.isEmpty()) {
             println("<empty stack>")
+
             return
         }
 
         for (rule in stack) {
-            println("(R) ${this.ruleNames[rule]}")
+            println(ruleNames[rule.ruleIndex])
         }
     }
 
@@ -756,16 +877,16 @@ class CodeCompletionCore(val atn: ATN, val vocabulary: Vocabulary, val ruleNames
 // Utils
 //
 
-private fun <E> MutableList<E>.push(element: E) {
-    this.add(element)
-}
+private fun longestCommonPrefix(a: List<Int>, b: List<Int>): TokenList {
+    val result: TokenList = ArrayList()
+    val minLength = minOf(a.size, b.size)
 
-private fun <E> MutableList<E>.pop() : E {
-    val initialSize = this.size
-    val el = this.removeAt(this.size - 1)
-    val afterSize = this.size
-    if (afterSize != (initialSize - 1)) {
-        throw RuntimeException()
+    for (i in 0 until minLength) {
+        if (a[i] != b[i]) {
+            break
+        }
+        result.add(a[i])
     }
-    return el
+
+    return result
 }

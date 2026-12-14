@@ -1,164 +1,107 @@
-buildscript {
-    ext.kotlin_version = '1.4.0'
-
-    repositories {
-        mavenCentral()
-        maven {
-            name 'JFrog OSS snapshot repo'
-            url  'https://oss.jfrog.org/oss-snapshot-local/'
-        }
-        jcenter()
-    }
-
-    dependencies {
-        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
-    }
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '2.5.0'
+    id 'antlr'
+    id 'java-library'
+    id 'maven-publish'
 }
-
-def c3Version = '0.2.1-SNAPSHOT'
-ext.kolasu_version = 'v1.0.0'
-
-task version {
-    doLast {
-        print "Version ${c3Version}"
-    }
-}
-
-apply plugin: 'kotlin'
-apply plugin: 'java'
-apply plugin: 'antlr'
-apply plugin: 'maven'
-apply plugin: 'idea'
 
 group = 'me.tomassetti.antlr4c3'
-version = c3Version    
+version = '0.3.0-SNAPSHOT'
+
+ext {
+    antlrVersion = '4.13.2'
+    junitVersion = '5.14.0'
+    kotlinVersion = '2.5.0'
+}
 
 repositories {
-    mavenLocal()
     mavenCentral()
-    jcenter()
-    maven { url 'https://jitpack.io' }
 }
-
-ext.antlr_version = '4.8-1'
 
 dependencies {
-  antlr "org.antlr:antlr4:$antlr_version"
-  compile "org.antlr:antlr4-runtime:$antlr_version"
-  compile "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
-  compile "org.jetbrains.kotlin:kotlin-reflect:$kotlin_version"
-  compile 'com.fifesoft:rsyntaxtextarea:2.5.8'
-  compile 'com.fifesoft:autocomplete:2.5.8'
-  compile "com.github.strumenta:kolasu:$kolasu_version"
-  compile group: 'org.javassist', name: 'javassist', version: '3.21.0-GA'
-  testCompile "org.jetbrains.kotlin:kotlin-test:$kotlin_version"
-  testCompile "org.jetbrains.kotlin:kotlin-test-junit:$kotlin_version"
-  testCompile 'junit:junit:4.12'
+    antlr "org.antlr:antlr4:$antlrVersion"
+    implementation "org.antlr:antlr4-runtime:$antlrVersion"
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion"
+
+    testImplementation "org.jetbrains.kotlin:kotlin-test-junit5:$kotlinVersion"
+    testImplementation "org.junit.jupiter:junit-jupiter:$junitVersion"
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
-generateGrammarSource {
-    maxHeapSize = "64m"
-    arguments += ['-package', 'me.tomassetti.antlr4c3']
-    outputDirectory = new File("generated-src/antlr/main/me/tomassetti/antlr4c3".toString())
+java {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+    withSourcesJar()
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 11
+}
+
+tasks.register('version') {
+    doLast {
+        println "Version ${project.version}"
+    }
 }
 
 generateTestGrammarSource {
-    maxHeapSize = "64m"
     arguments += ['-package', 'me.tomassetti.antlr4c3']
-    outputDirectory = new File("generated-src/antlr/test/me/tomassetti/antlr4c3".toString())
-}
-
-compileJava.dependsOn generateGrammarSource
-compileKotlin.dependsOn generateGrammarSource
-compileTestJava.dependsOn generateTestGrammarSource
-compileTestKotlin.dependsOn generateTestGrammarSource
-sourceSets {
-    generated {
-        java.srcDir 'generated-src/antlr/main/'
-    }
-    testGenerated {
-        java.srcDir 'generated-src/antlr/test/'  
-    }
-}
-compileJava.source sourceSets.generated.java, sourceSets.main.java
-compileTestJava.source sourceSets.testGenerated.java, sourceSets.test.java
-
-clean{
-    delete "generated-src"
-}
-
-idea {
-    module {
-        sourceDirs += file("generated-src/antlr/main")
-        testSourceDirs += file("generated-src/antlr/test")        
-    }
+    outputDirectory = file('build/generated-src/antlr/test')
 }
 
 sourceSets {
-    main {
-        java {
-            srcDirs 'generated-src/antlr/main'
-        }
-        kotlin {
-            srcDirs 'src/main/kotlin'
-        }
-    }
     test {
         java {
-            srcDirs 'generated-src/antlr/test'
+            srcDirs 'build/generated-src/antlr/test'
         }
         kotlin {
             srcDirs 'src/test/kotlin'
-        }   
-    }
-}
-
-sourceCompatibility = 1.8
-targetCompatibility = 1.8
-
-task javadocJar(type: Jar) {
-    classifier = 'javadoc'
-    from javadoc
-}
-
-task sourcesJar(type: Jar) {
-    classifier = 'sources'
-    from sourceSets.main.allSource
-}
-
-if (JavaVersion.current().isJava8Compatible()) {
-    allprojects {
-        tasks.withType(Javadoc) {
-            options.addStringOption('Xdoclint:none', '-quiet')
         }
     }
 }
 
-artifacts {
-    archives javadocJar, sourcesJar
+tasks.named('compileTestJava') {
+    dependsOn tasks.named('generateTestGrammarSource')
 }
 
-task generatePom {
-    doLast {
-        def generatedPom = pom {
-            project {
-                name project.name
-                description 'ANTLR4-C3 provides autocompletion for ANTLR4 projects'
-                version c3Version
-                packaging 'jar'
-                url 'https://github.com/ftomassetti/antlr4-c3-kotlin'
+tasks.named('sourcesJar') {
+    dependsOn tasks.named('generateGrammarSource')
+}
+
+tasks.named('compileTestKotlin') {
+    dependsOn tasks.named('generateTestGrammarSource')
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            pom {
+                name = 'antlr4-c3-kotlin'
+                description = 'ANTLR4-C3 provides autocompletion for ANTLR4 projects'
+                url = 'https://github.com/ftomassetti/antlr4-c3-kotlin'
 
                 scm {
-                    connection 'scm:git:https://github.com/ftomassetti/antlr4-c3-kotlin.git'
-                    developerConnection 'scm:git:git@github.com:ftomassetti/antlr4-c3-kotlin.git'
-                    url 'https://github.com/ftomassetti/antlr4-c3-kotlin.git'
+                    connection = 'scm:git:https://github.com/ftomassetti/antlr4-c3-kotlin.git'
+                    developerConnection = 'scm:git:git@github.com:ftomassetti/antlr4-c3-kotlin.git'
+                    url = 'https://github.com/ftomassetti/antlr4-c3-kotlin.git'
                 }
 
                 licenses {
                     license {
-                        name 'The MIT License (MIT)'
-                        url 'http://opensource.org/licenses/MIT'
-                        distribution 'repo'
+                        name = 'The MIT License (MIT)'
+                        url = 'http://opensource.org/licenses/MIT'
+                        distribution = 'repo'
                     }
                 }
 
@@ -171,6 +114,5 @@ task generatePom {
                 }
             }
         }
-        generatedPom.writeTo("$buildDir/pom.xml")
     }
 }
