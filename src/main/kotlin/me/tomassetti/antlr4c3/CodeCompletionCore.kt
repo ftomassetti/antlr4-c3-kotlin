@@ -140,6 +140,10 @@ class CodeCompletionCore(private val parser: Parser) {
         private val followSetsByATN =
             ConcurrentHashMap<String, ConcurrentHashMap<Int, FollowSetsHolder>>()
 
+        // Memoization points for follow set collection depend only on the ATN, so they are computed once per parser
+        // class and shared between all instances.
+        private val followSetMemoStatesByATN = ConcurrentHashMap<String, BooleanArray>()
+
         private val atnStateTypeMap: List<String> = listOf(
             "invalid",
             "basic",
@@ -495,7 +499,9 @@ class CodeCompletionCore(private val parser: Parser) {
      * For each ATN state (by state number) whether the result of a follow set collection starting there may be
      * memoized and reused within one follow set determination. See [FollowSetCollector] for the reasoning.
      */
-    private val followSetMemoStates: BooleanArray by lazy { determineFollowSetMemoStates() }
+    private val followSetMemoStates: BooleanArray by lazy {
+        followSetMemoStatesByATN.computeIfAbsent(parser.javaClass.name) { determineFollowSetMemoStates() }
+    }
 
     /**
      * A state is a memoization point if collection can reach it more than once (it is a rule start state or has
