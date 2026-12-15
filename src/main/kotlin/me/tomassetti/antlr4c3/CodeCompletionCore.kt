@@ -140,6 +140,10 @@ class CodeCompletionCore(private val parser: Parser) {
         private val followSetsByATN =
             ConcurrentHashMap<String, ConcurrentHashMap<Int, FollowSetsHolder>>()
 
+        // Memoization points for follow set collection depend only on the ATN, so they are computed once per parser
+        // class and shared between all instances.
+        private val followSetMemoStatesByATN = ConcurrentHashMap<String, BooleanArray>()
+
         private val atnStateTypeMap: List<String> = listOf(
             "invalid",
             "basic",
@@ -476,11 +480,10 @@ class CodeCompletionCore(private val parser: Parser) {
      * Entry point for the recursive follow set collection function.
      */
     private fun determineFollowSets(start: ATNState, stop: ATNState): FollowSetsHolder {
-        val sets = ArrayList<FollowSetWithPath>()
-        val stateStack = ArrayList<ATNState>()
-        val ruleStack = ArrayList<Int>()
         followSetsUsePredicates = false
-        val isExhaustive = collectFollowSets(start, stop, sets, stateStack, ruleStack)
+        val collector = FollowSetCollector(start.ruleIndex, stop)
+        val isExhaustive = collector.collectFollowSets(start)
+        val sets = collector.followSets()
 
         // Sets are split by path to allow translating them to preferred rules. But for quick hit tests
         // it is also useful to have a set with all symbols combined.
@@ -493,76 +496,287 @@ class CodeCompletionCore(private val parser: Parser) {
     }
 
     /**
-     * Collects possible tokens which could be matched following the given ATN state. This is essentially the same
-     * algorithm as used in the LL1Analyzer class, but here we consider predicates also and use no parser rule context.
-     *
-     * Returns true if the follow set is exhaustive, i.e. we terminated before the rule end was reached, so no
-     * subsequent rules could add tokens.
+     * For each ATN state (by state number) whether the result of a follow set collection starting there may be
+     * memoized and reused within one follow set determination. See [FollowSetCollector] for the reasoning.
      */
-    private fun collectFollowSets(s: ATNState, stopState: ATNState, followSets: MutableList<FollowSetWithPath>,
-        stateStack: MutableList<ATNState>, ruleStack: MutableList<Int>): Boolean {
+    private val followSetMemoStates: BooleanArray by lazy {
+        followSetMemoStatesByATN.computeIfAbsent(parser.javaClass.name) { determineFollowSetMemoStates() }
+    }
 
-        if (stateStack.any { it === s }) {
-            return true
+    /**
+     * A state is a memoization point if collection can reach it more than once (it is a rule start state or has
+     * several predecessors) and it is not part of a cycle in its rule. Edges are the ones [FollowSetCollector] can
+     * follow without leaving the current rule invocation: epsilon transitions, and from a rule transition to its
+     * follow state. Cycles are found with an iterative version of Tarjan's strongly connected components algorithm.
+     */
+    private fun determineFollowSetMemoStates(): BooleanArray {
+        val count = atn.states.size
+        val successors = Array(count) { IntArray(0) }
+        val predecessorCount = IntArray(count)
+        for (state in atn.states) {
+            if (state == null || state.stateType == ATNState.RULE_STOP) {
+                continue
+            }
+
+            val targets = ArrayList<Int>()
+            for (transition in state.transitions) {
+                if (transition is RuleTransition) {
+                    targets.add(transition.followState.stateNumber)
+                } else if (transition.isEpsilon) {
+                    targets.add(transition.target.stateNumber)
+                }
+            }
+            successors[state.stateNumber] = targets.toIntArray()
+            for (target in targets) {
+                ++predecessorCount[target]
+            }
         }
-        stateStack.add(s)
 
-        if (s === stopState || s.stateType == ATNState.RULE_STOP) {
-            stateStack.removeAt(stateStack.size - 1)
+        val cyclic = BooleanArray(count)
+        val index = IntArray(count) { -1 }
+        val lowLink = IntArray(count)
+        val onStack = BooleanArray(count)
+        val componentStack = ArrayList<Int>()
+        val callStack = ArrayList<IntArray>() // Pairs of state number and next successor position.
+        var nextIndex = 0
+        for (root in 0 until count) {
+            if (index[root] >= 0) {
+                continue
+            }
 
-            return false
-        }
-
-        var isExhaustive = true
-        for (transition in s.transitions) {
-            if (transition is RuleTransition) {
-                if (ruleStack.contains(transition.target.ruleIndex)) {
+            index[root] = nextIndex
+            lowLink[root] = nextIndex++
+            componentStack.add(root)
+            onStack[root] = true
+            callStack.add(intArrayOf(root, 0))
+            while (callStack.isNotEmpty()) {
+                val frame = callStack[callStack.size - 1]
+                val state = frame[0]
+                if (frame[1] < successors[state].size) {
+                    val next = successors[state][frame[1]++]
+                    if (next == state) {
+                        cyclic[state] = true
+                    }
+                    if (index[next] < 0) {
+                        index[next] = nextIndex
+                        lowLink[next] = nextIndex++
+                        componentStack.add(next)
+                        onStack[next] = true
+                        callStack.add(intArrayOf(next, 0))
+                    } else if (onStack[next]) {
+                        lowLink[state] = minOf(lowLink[state], index[next])
+                    }
                     continue
                 }
 
-                ruleStack.add(transition.target.ruleIndex)
-                val ruleFollowSetsIsExhaustive = collectFollowSets(
-                    transition.target, stopState, followSets, stateStack, ruleStack)
-                ruleStack.removeAt(ruleStack.size - 1)
-
-                // If the subrule had an epsilon transition to the rule end, the tokens added to
-                // the follow set are non-exhaustive and we should continue processing subsequent transitions post-rule.
-                if (!ruleFollowSetsIsExhaustive) {
-                    val nextStateFollowSetsIsExhaustive = collectFollowSets(
-                        transition.followState, stopState, followSets, stateStack, ruleStack)
-                    isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
+                callStack.removeAt(callStack.size - 1)
+                if (callStack.isNotEmpty()) {
+                    val parent = callStack[callStack.size - 1][0]
+                    lowLink[parent] = minOf(lowLink[parent], lowLink[state])
                 }
-            } else if (transition is PredicateTransition) {
-                followSetsUsePredicates = true
-                if (checkPredicate(transition)) {
-                    val nextStateFollowSetsIsExhaustive = collectFollowSets(
-                        transition.target, stopState, followSets, stateStack, ruleStack)
-                    isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
-                }
-            } else if (transition.isEpsilon) {
-                val nextStateFollowSetsIsExhaustive = collectFollowSets(
-                    transition.target, stopState, followSets, stateStack, ruleStack)
-                isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
-            } else if (transition.serializationType == Transition.WILDCARD) {
-                val set = FollowSetWithPath(IntervalSet.of(Token.MIN_USER_TOKEN_TYPE, atn.maxTokenType))
-                set.path = ruleStack.toMutableList()
-                followSets.add(set)
-            } else {
-                var label = transition.label()
-                if (label != null && label.size() > 0) {
-                    if (transition.serializationType == Transition.NOT_SET) {
-                        label = label.complement(Token.MIN_USER_TOKEN_TYPE, atn.maxTokenType)
-                    }
-                    val set = FollowSetWithPath(label)
-                    set.path = ruleStack.toMutableList()
-                    set.following = getFollowingTokens(transition)
-                    followSets.add(set)
+                if (lowLink[state] == index[state]) {
+                    var member: Int
+                    val componentStart = componentStack.lastIndexOf(state)
+                    val isCycle = componentStack.size - componentStart > 1
+                    do {
+                        member = componentStack.removeAt(componentStack.size - 1)
+                        onStack[member] = false
+                        if (isCycle) {
+                            cyclic[member] = true
+                        }
+                    } while (member != state)
                 }
             }
         }
-        stateStack.removeAt(stateStack.size - 1)
 
-        return isExhaustive
+        return BooleanArray(count) {
+            val state = atn.states[it]
+            state != null && !cyclic[it] && state.stateType != ATNState.RULE_STOP
+                && (state.stateType == ATNState.RULE_START || predecessorCount[it] > 1)
+        }
+    }
+
+    // A memoized follow set collection result: whether it is exhaustive, and the follow sets it added, in the order of
+    // their last occurrence.
+    private class FollowSetMemo(val isExhaustive: Boolean, val sets: List<FollowSetWithPath>)
+
+    // Identifies a follow set: the transition it was created for and the rule stack (context) it was found with.
+    private data class FollowSetKey(val context: Int, val transition: Transition)
+
+    /**
+     * Collects the follow sets for one call of [determineFollowSets].
+     *
+     * Without memoization, the recursion only stops at states on the active path ([stateStack]), so subgraphs which
+     * were already completely traversed are traversed again whenever they are reached on another path. With nested
+     * nullable rules (e.g. `r0: r1 r1; r1: r2 r2; ...; rn: ;`) this takes exponential time and produces exponentially
+     * many identical follow sets. Hence:
+     *
+     * - Each follow set is created once per transition and rule stack. Every time it is found again it is appended
+     *   to [log] again, and [followSets] returns the distinct sets in the order of their last occurrence. The
+     *   consumers of follow sets (candidate tokens, their contexts and following tokens, preferred rules) give the
+     *   same result for this list as for the full list with duplicates, since later sets override earlier ones.
+     *
+     * - The result of a collection starting at a memoization point (see [determineFollowSetMemoStates]) is stored
+     *   per state and rule stack, and replayed when the same state is reached with the same rule stack again.
+     *
+     * Replaying is only correct if a new collection would do exactly the same, i.e. if no state it visits is on
+     * the active path below its start state, which would cut it short. Within one rule invocation such a state
+     * would form a cycle with the start state, which memoization points are never part of. A state of another
+     * rule invocation on the active path cannot be visited again, since a rule on the rule stack is never entered
+     * again; the one exception is the start rule, which is not on the rule stack initially and can be entered once
+     * more. Collections which visit the start rule in such a nested invocation ([tainted]), or which were cut short
+     * by a state below their start state ([lowestHit]), are never memoized.
+     *
+     * Predicates are evaluated again only if their results are not memoized, which is fine since they cannot change
+     * during one follow set determination ([followSetsUsePredicates] was set when they were first evaluated). The
+     * memoized results are not kept beyond one determination.
+     */
+    private inner class FollowSetCollector(private val startRule: Int, private val stopState: ATNState) {
+        private val stateStack = ArrayList<ATNState>()
+        private val ruleStack = ArrayList<Int>()
+
+        // The current rule stack as a number, assigned in order of first use. 0 is the empty rule stack.
+        private var context = 0
+        private val childContexts = HashMap<Long, Int>()
+
+        private val log = ArrayList<FollowSetWithPath>()
+        private val createdSets = HashMap<FollowSetKey, FollowSetWithPath>()
+        private val memo = HashMap<Long, FollowSetMemo>()
+
+        // The lowest position in the state stack where the current collection hit the active path.
+        private var lowestHit = Int.MAX_VALUE
+
+        // Set if the current collection visited the start rule in a nested invocation.
+        private var tainted = false
+
+        fun followSets(): List<FollowSetWithPath> = compactLog(0)
+
+        /**
+         * Collects possible tokens which could be matched following the given ATN state. This is essentially the
+         * same algorithm as used in the LL1Analyzer class, but here we consider predicates also and use no parser
+         * rule context.
+         *
+         * Returns true if the follow set is exhaustive, i.e. we terminated before the rule end was reached, so no
+         * subsequent rules could add tokens.
+         */
+        fun collectFollowSets(s: ATNState): Boolean {
+            val stackPosition = stateStack.indexOfFirst { it === s }
+            if (stackPosition >= 0) {
+                lowestHit = minOf(lowestHit, stackPosition)
+
+                return true
+            }
+
+            if (s === stopState || s.stateType == ATNState.RULE_STOP) {
+                return false
+            }
+
+            val memoKey = if (followSetMemoStates[s.stateNumber]) {
+                (s.stateNumber.toLong() shl 32) or context.toLong()
+            } else {
+                -1L
+            }
+            if (memoKey >= 0) {
+                val memoized = memo[memoKey]
+                if (memoized != null) {
+                    log.addAll(memoized.sets)
+
+                    return memoized.isExhaustive
+                }
+            }
+
+            val startPosition = stateStack.size
+            val logStart = log.size
+            val outerLowestHit = lowestHit
+            val outerTainted = tainted
+            lowestHit = Int.MAX_VALUE
+            tainted = s.ruleIndex == startRule && context != 0
+            stateStack.add(s)
+
+            var isExhaustive = true
+            for (transition in s.transitions) {
+                if (transition is RuleTransition) {
+                    if (ruleStack.contains(transition.target.ruleIndex)) {
+                        continue
+                    }
+
+                    val outerContext = context
+                    context = childContexts.getOrPut((outerContext.toLong() shl 32) or
+                        transition.target.ruleIndex.toLong()) { childContexts.size + 1 }
+                    ruleStack.add(transition.target.ruleIndex)
+                    val ruleFollowSetsIsExhaustive = collectFollowSets(transition.target)
+                    ruleStack.removeAt(ruleStack.size - 1)
+                    context = outerContext
+
+                    // If the subrule had an epsilon transition to the rule end, the tokens added to
+                    // the follow set are non-exhaustive and we should continue processing subsequent transitions
+                    // post-rule.
+                    if (!ruleFollowSetsIsExhaustive) {
+                        val nextStateFollowSetsIsExhaustive = collectFollowSets(transition.followState)
+                        isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
+                    }
+                } else if (transition is PredicateTransition) {
+                    followSetsUsePredicates = true
+                    if (checkPredicate(transition)) {
+                        val nextStateFollowSetsIsExhaustive = collectFollowSets(transition.target)
+                        isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
+                    }
+                } else if (transition.isEpsilon) {
+                    val nextStateFollowSetsIsExhaustive = collectFollowSets(transition.target)
+                    isExhaustive = isExhaustive && nextStateFollowSetsIsExhaustive
+                } else if (transition.serializationType == Transition.WILDCARD) {
+                    addFollowSet(transition) {
+                        FollowSetWithPath(IntervalSet.of(Token.MIN_USER_TOKEN_TYPE, atn.maxTokenType))
+                    }
+                } else {
+                    val label = transition.label()
+                    if (label != null && label.size() > 0) {
+                        addFollowSet(transition) {
+                            val intervals = if (transition.serializationType == Transition.NOT_SET) {
+                                label.complement(Token.MIN_USER_TOKEN_TYPE, atn.maxTokenType)
+                            } else {
+                                label
+                            }
+                            FollowSetWithPath(intervals).also { it.following = getFollowingTokens(transition) }
+                        }
+                    }
+                }
+            }
+            stateStack.removeAt(stateStack.size - 1)
+
+            if (memoKey >= 0 && lowestHit >= startPosition && !tainted) {
+                memo[memoKey] = FollowSetMemo(isExhaustive, compactLog(logStart))
+            }
+            lowestHit = minOf(outerLowestHit, lowestHit)
+            tainted = outerTainted || tainted
+
+            return isExhaustive
+        }
+
+        private fun addFollowSet(transition: Transition, create: () -> FollowSetWithPath) {
+            log.add(createdSets.getOrPut(FollowSetKey(context, transition)) {
+                create().also { it.path = ruleStack.toMutableList() }
+            })
+        }
+
+        /**
+         * Replaces the log entries from the given position on by the distinct entries in the order of their last
+         * occurrence, which does not change the order of last occurrences in the whole log. Returns these entries.
+         */
+        private fun compactLog(from: Int): List<FollowSetWithPath> {
+            val seen = HashSet<FollowSetWithPath>() // Identity based, these sets are unique per key.
+            val result = ArrayList<FollowSetWithPath>()
+            for (i in log.size - 1 downTo from) {
+                if (seen.add(log[i])) {
+                    result.add(log[i])
+                }
+            }
+            result.reverse()
+            log.subList(from, log.size).clear()
+            log.addAll(result)
+
+            return result
+        }
     }
 
     /**
