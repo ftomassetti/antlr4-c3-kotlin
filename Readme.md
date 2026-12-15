@@ -37,7 +37,7 @@ val candidates = core.collectCandidates(caretTokenIndex, context)
 
 ## Building
 
-Run `./gradlew check` to generate the test parsers and run the test suite. The library targets Java 11 and uses Kotlin 2.5, Gradle 8.14 and ANTLR 4.13.2.
+Run `./gradlew check` to generate the test parsers and run the test suite. The library targets Java 11 and uses Kotlin 2.5, Gradle 9.9 and ANTLR 4.13.2. Plugin and dependency versions, and the JVM target, are defined in `gradle/libs.versions.toml`.
 
 ## License
 
