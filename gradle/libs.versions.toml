@@ -4,6 +4,8 @@ jvmTarget = "11"
 kotlin = "2.5.0"
 antlr = "4.13.2"
 junit = "5.14.0"
+dokka = "2.3.1"
+mavenPublish = "0.37.0"
 
 [libraries]
 antlr4 = { module = "org.antlr:antlr4", version.ref = "antlr" }
@@ -15,3 +17,5 @@ junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher
 
 [plugins]
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+dokka-javadoc = { id = "org.jetbrains.dokka-javadoc", version.ref = "dokka" }
+maven-publish = { id = "com.vanniktech.maven.publish", version.ref = "mavenPublish" }
