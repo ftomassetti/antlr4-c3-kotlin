@@ -51,7 +51,7 @@ tasks.register('version') {
 }
 
 generateTestGrammarSource {
-    arguments += ['-package', 'me.tomassetti.antlr4c3']
+    packageName = 'me.tomassetti.antlr4c3'
     outputDirectory = file('build/generated-src/antlr/test')
 }
 
