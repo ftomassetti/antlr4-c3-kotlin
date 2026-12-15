@@ -12,6 +12,7 @@ import org.antlr.v4.runtime.ParserRuleContext
 import org.antlr.v4.runtime.RecognitionException
 import org.antlr.v4.runtime.Recognizer
 import org.antlr.v4.runtime.Token
+import org.antlr.v4.runtime.UnbufferedTokenStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -32,6 +33,20 @@ class ExprCoreTest {
         val tokens = CommonTokenStream(lexer)
 
         return ExprParser(tokens)
+    }
+
+    @Test
+    fun worksWithUnbufferedTokenStream() {
+        val lexer = ExprLexer(CharStreams.fromString("var c = a + b"))
+        val parser = ExprParser(UnbufferedTokenStream<Token>(lexer))
+        parser.removeErrorListeners()
+
+        val candidates = CodeCompletionCore(parser).collectCandidates(3)
+
+        assertFalse(candidates.isCancelled)
+        val expected = CodeCompletionCore(createParser("var c = a + b")).collectCandidates(3)
+        assertEquals(expected.tokens, candidates.tokens)
+        assertEquals(expected.rules.keys, candidates.rules.keys)
     }
 
     @Test
@@ -519,6 +534,32 @@ class PredicateCoreTest {
 
         val core = CodeCompletionCore(parser)
         val candidates = core.collectCandidates(1, ctx, CollectCandidatesOptions(timeout = 100))
+
+        assertTrue(candidates.isCancelled)
+    }
+
+    @Test
+    fun reportsTimeoutSpentComputingFollowSets() {
+        val parser = PredicateParser(CommonTokenStream(PredicateLexer(CharStreams.fromString("LOREM "))))
+        parser.removeErrorListeners()
+        val ctx = parser.timeoutRule()
+        parser.walkDelay = true
+
+        val candidates = CodeCompletionCore(parser).collectCandidates(0, ctx, CollectCandidatesOptions(timeout = 100))
+
+        assertTrue(candidates.isCancelled)
+    }
+
+    @Test
+    fun reportsCancellationCallbackThatFlipsDuringTraversal() {
+        val parser = PredicateParser(CommonTokenStream(PredicateLexer(CharStreams.fromString("LOREM "))))
+        parser.removeErrorListeners()
+        val ctx = parser.timeoutRule()
+        parser.walkDelay = true
+
+        val start = System.nanoTime()
+        val candidates = CodeCompletionCore(parser).collectCandidates(0, ctx,
+            CollectCandidatesOptions(isCancelled = { System.nanoTime() - start > 50_000_000L }))
 
         assertTrue(candidates.isCancelled)
     }

@@ -241,8 +241,14 @@ class CodeCompletionCore(private val parser: Parser) {
         val tokenStream = parser.tokenStream
 
         tokens = ArrayList()
-        val savedIndex = tokenStream.index()
         var positioned = false
+        // Streams that do not buffer (e.g. UnbufferedTokenStream) only allow seeking within marked ranges, so keep the
+        // tokens from the current position alive while they are collected. Only positions at or after the current
+        // stream position can be revisited on such streams, so a start index before it is not supported there.
+        val marker = tokenStream.mark()
+        // Force lazy initialization of cold streams, so that the index to restore is well defined.
+        tokenStream.LT(1)
+        val savedIndex = tokenStream.index()
         try {
             if (!checkCancelled(true)) {
                 tokenStream.seek(tokenStartIndex)
@@ -257,6 +263,12 @@ class CodeCompletionCore(private val parser: Parser) {
                         break
                     }
 
+                    if (tokenStream is UnbufferedTokenStream<*> && token.channel != Token.DEFAULT_CHANNEL) {
+                        // Unlike CommonTokenStream, UnbufferedTokenStream does not filter by channel on its own.
+                        tokenStream.consume()
+                        continue
+                    }
+
                     tokens.add(token)
                     if (token.tokenIndex >= caretTokenIndex || token.type == Token.EOF) {
                         break
@@ -267,9 +279,9 @@ class CodeCompletionCore(private val parser: Parser) {
             }
         } finally {
             if (positioned) {
-                // A cold stream has no stored index yet; leave it where lazy initialization would put it.
-                tokenStream.seek(if (savedIndex >= 0) savedIndex else 0)
+                tokenStream.seek(savedIndex)
             }
+            tokenStream.release(marker)
         }
 
         if (!cancelled) {
@@ -302,6 +314,9 @@ class CodeCompletionCore(private val parser: Parser) {
             println("States processed: $statesProcessed")
             candidates.show(ruleNames, vocabulary)
         }
+
+        // Time may have been spent computing follow sets, or the callback may have flipped during the walk.
+        checkCancelled(true)
 
         // The core reuses its collection for the next call, so hand out a snapshot that stays stable.
         val result = CandidatesCollection()
