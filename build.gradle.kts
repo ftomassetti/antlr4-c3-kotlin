@@ -9,10 +9,11 @@ plugins {
     `java-library`
     alias(libs.plugins.dokka.javadoc)
     alias(libs.plugins.maven.publish)
+    alias(libs.plugins.release)
 }
 
 group = "me.tomassetti.antlr4c3"
-version = "0.3.0-SNAPSHOT"
+// The version is defined in gradle.properties, where the release plugin updates it.
 
 // Single source of truth for the JVM target, defined in gradle/libs.versions.toml.
 val jvmTargetVersion: String = libs.versions.jvmTarget.get()
@@ -97,7 +98,8 @@ mavenPublishing {
     coordinates(project.group.toString(), "antlr4-c3-kotlin", project.version.toString())
 
     // Upload to the Central Portal; credentials come from the mavenCentralUsername and
-    // mavenCentralPassword Gradle properties. The deployment must be released manually on the portal.
+    // mavenCentralPassword Gradle properties. publishToMavenCentral only uploads the deployment, while
+    // publishAndReleaseToMavenCentral (used by the release task below) also releases it.
     publishToMavenCentral()
 
     // Sign only when a key is provided, so local builds and CI do not need one.
@@ -137,4 +139,22 @@ mavenPublishing {
 // The sources jar task is registered by configure(KotlinJvm(...)) above.
 tasks.named("sourcesJar") {
     dependsOn(tasks.generateGrammarSource)
+}
+
+// `./gradlew release` (net.researchgate.release) removes -SNAPSHOT from gradle.properties, then runs
+// the build in a nested Gradle build, which reads the release version afresh, so the published
+// coordinates do not carry -SNAPSHOT. Afterwards it commits, tags and pushes the release and moves to
+// the next -SNAPSHOT version.
+release {
+    tagTemplate = "v\${version}"
+    buildTasks = listOf("build")
+    git {
+        requireBranch = "master"
+        pushToRemote = "origin"
+    }
+}
+
+// Publish the release version to Maven Central and release the deployment, as part of the release build.
+tasks.afterReleaseBuild {
+    dependsOn("publishAndReleaseToMavenCentral")
 }
