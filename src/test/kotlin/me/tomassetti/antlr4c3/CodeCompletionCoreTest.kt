@@ -13,6 +13,8 @@ import org.antlr.v4.runtime.RecognitionException
 import org.antlr.v4.runtime.Recognizer
 import org.antlr.v4.runtime.Token
 import org.antlr.v4.runtime.UnbufferedTokenStream
+import org.junit.jupiter.api.Timeout
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -615,5 +617,70 @@ class ChannelCoreTest {
         val candidates = core.collectCandidates(1)
 
         assertEquals(setOf(ChannelLexer.IPSUM), candidates.tokens.keys)
+    }
+}
+
+class NullableCoreTest {
+    // Without the fix each of these collections walks the nullable rules exponentially often. The rules are not
+    // parsed: ANTLR's own adaptive prediction would walk the same chains. Instead a context is created by hand.
+    private fun collect(ruleIndex: Int, preferredRules: Set<Int> = emptySet()): CandidatesCollection {
+        val tokenStream = CommonTokenStream(NullableLexer(CharStreams.fromString("")))
+        tokenStream.fill()
+        val parser = NullableParser(tokenStream)
+        parser.removeErrorListeners()
+        val ctx = object : ParserRuleContext(null, -1) {
+            override fun getRuleIndex() = ruleIndex
+        }
+        ctx.start = tokenStream.get(0)
+
+        val core = CodeCompletionCore(parser)
+        core.preferredRules = preferredRules.toMutableSet()
+        val candidates = core.collectCandidates(0, ctx)
+        assertFalse(candidates.isCancelled)
+
+        return candidates
+    }
+
+    private fun rule(name: String) = NullableParser.ruleNames.indexOf(name)
+
+    @Test
+    @Timeout(value = 2, unit = TimeUnit.SECONDS)
+    fun walksNullableDoublingChainOnlyOnce() {
+        val candidates = collect(NullableParser.RULE_chain)
+
+        assertEquals(setOf(NullableLexer.B), candidates.tokens.keys)
+        assertEquals(listOf(NullableParser.RULE_chain), candidates.tokensContext[NullableLexer.B])
+    }
+
+    @Test
+    @Timeout(value = 2, unit = TimeUnit.SECONDS)
+    fun keepsTokenPathsThroughNullableDoublingChain() {
+        val chainPath = listOf(NullableParser.RULE_predicatedChain) + (0 until 24).map { rule("predicatedChain$it") }
+
+        var candidates = collect(NullableParser.RULE_predicatedChain)
+        assertEquals(setOf(NullableLexer.A, NullableLexer.B), candidates.tokens.keys)
+        assertEquals(chainPath + rule("predicatedChain24"), candidates.tokensContext[NullableLexer.A])
+        assertEquals(listOf(NullableParser.RULE_predicatedChain), candidates.tokensContext[NullableLexer.B])
+        assertTrue(candidates.rules.isEmpty())
+
+        candidates = collect(NullableParser.RULE_predicatedChain, setOf(rule("predicatedChain24")))
+        assertEquals(setOf(NullableLexer.B), candidates.tokens.keys)
+        assertEquals(setOf(rule("predicatedChain24")), candidates.rules.keys)
+        assertEquals(chainPath, candidates.rules[rule("predicatedChain24")]!!.ruleList)
+    }
+
+    @Test
+    @Timeout(value = 2, unit = TimeUnit.SECONDS)
+    fun walksRestOfRuleOnlyOnceAfterNullableAlternatives() {
+        var candidates = collect(NullableParser.RULE_alternatives)
+        assertEquals(setOf(NullableLexer.A, NullableLexer.C, NullableLexer.D), candidates.tokens.keys)
+        assertEquals(listOf(NullableParser.RULE_alternatives, NullableParser.RULE_nullableA),
+            candidates.tokensContext[NullableLexer.A])
+        assertEquals(listOf(NullableParser.RULE_alternatives), candidates.tokensContext[NullableLexer.C])
+
+        candidates = collect(NullableParser.RULE_alternatives, setOf(NullableParser.RULE_nullableA))
+        assertEquals(setOf(NullableLexer.C, NullableLexer.D), candidates.tokens.keys)
+        assertEquals(setOf(NullableParser.RULE_nullableA), candidates.rules.keys)
+        assertEquals(listOf(NullableParser.RULE_alternatives), candidates.rules[NullableParser.RULE_nullableA]!!.ruleList)
     }
 }
