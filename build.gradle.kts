@@ -1,10 +1,14 @@
+import com.vanniktech.maven.publish.JavadocJar
+import com.vanniktech.maven.publish.KotlinJvm
+import com.vanniktech.maven.publish.SourcesJar
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
     antlr
     `java-library`
-    `maven-publish`
+    alias(libs.plugins.dokka.javadoc)
+    alias(libs.plugins.maven.publish)
 }
 
 group = "me.tomassetti.antlr4c3"
@@ -27,10 +31,15 @@ dependencies {
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
+// The antlr plugin makes `api` extend `antlr`, which would leak the ANTLR tool into the published POM.
+// The library only needs antlr4-runtime at runtime.
+configurations.api {
+    setExtendsFrom(extendsFrom.filter { it.name != "antlr" })
+}
+
 java {
     sourceCompatibility = JavaVersion.toVersion(jvmTargetVersion)
     targetCompatibility = JavaVersion.toVersion(jvmTargetVersion)
-    withSourcesJar()
 }
 
 kotlin {
@@ -70,10 +79,6 @@ tasks.compileTestJava {
     dependsOn(tasks.generateTestGrammarSource)
 }
 
-tasks.named("sourcesJar") {
-    dependsOn(tasks.generateGrammarSource)
-}
-
 tasks.compileTestKotlin {
     dependsOn(tasks.generateTestGrammarSource)
 }
@@ -82,37 +87,54 @@ tasks.test {
     useJUnitPlatform()
 }
 
-publishing {
-    publications {
-        create<MavenPublication>("mavenJava") {
-            from(components["java"])
-            pom {
-                name = "antlr4-c3-kotlin"
-                description = "ANTLR4-C3 provides autocompletion for ANTLR4 projects"
-                url = "https://github.com/ftomassetti/antlr4-c3-kotlin"
+mavenPublishing {
+    configure(
+        KotlinJvm(
+            javadocJar = JavadocJar.Dokka(tasks.dokkaGeneratePublicationJavadoc),
+            sourcesJar = SourcesJar.Sources(),
+        ),
+    )
+    coordinates(project.group.toString(), "antlr4-c3-kotlin", project.version.toString())
 
-                scm {
-                    connection = "scm:git:https://github.com/ftomassetti/antlr4-c3-kotlin.git"
-                    developerConnection = "scm:git:git@github.com:ftomassetti/antlr4-c3-kotlin.git"
-                    url = "https://github.com/ftomassetti/antlr4-c3-kotlin.git"
-                }
+    // Upload to the Central Portal; credentials come from the mavenCentralUsername and
+    // mavenCentralPassword Gradle properties. The deployment must be released manually on the portal.
+    publishToMavenCentral()
 
-                licenses {
-                    license {
-                        name = "The MIT License (MIT)"
-                        url = "http://opensource.org/licenses/MIT"
-                        distribution = "repo"
-                    }
-                }
+    // Sign only when a key is provided, so local builds and CI do not need one.
+    if (providers.gradleProperty("signingInMemoryKey").isPresent) {
+        signAllPublications()
+    }
 
-                developers {
-                    developer {
-                        id = "ftomassetti"
-                        name = "Federico Tomassetti"
-                        email = "federico@tomassetti.me"
-                    }
-                }
+    pom {
+        name = "antlr4-c3-kotlin"
+        description = "ANTLR4-C3 provides autocompletion for ANTLR4 projects"
+        url = "https://github.com/ftomassetti/antlr4-c3-kotlin"
+
+        scm {
+            connection = "scm:git:https://github.com/ftomassetti/antlr4-c3-kotlin.git"
+            developerConnection = "scm:git:git@github.com:ftomassetti/antlr4-c3-kotlin.git"
+            url = "https://github.com/ftomassetti/antlr4-c3-kotlin.git"
+        }
+
+        licenses {
+            license {
+                name = "The MIT License (MIT)"
+                url = "http://opensource.org/licenses/MIT"
+                distribution = "repo"
+            }
+        }
+
+        developers {
+            developer {
+                id = "ftomassetti"
+                name = "Federico Tomassetti"
+                email = "federico@tomassetti.me"
             }
         }
     }
+}
+
+// The sources jar task is registered by configure(KotlinJvm(...)) above.
+tasks.named("sourcesJar") {
+    dependsOn(tasks.generateGrammarSource)
 }
